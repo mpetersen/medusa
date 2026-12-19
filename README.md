@@ -1,1 +1,630 @@
-# medusa
+# Medusa
+
+> Keep an eye on many small projects at once.
+
+Medusa is a local, single-user project tracker for people who juggle many small
+projects in parallel. It is a single Rust binary that runs on your laptop,
+serves a web UI on `localhost`, and stores **everything as plain Markdown
+files** — ideally inside an Obsidian vault, so you can read and edit your data
+with any editor.
+
+> **Status:** Early development. This README describes the intended design.
+> Implemented so far (roadmap step 1): projects stored as Markdown, groups,
+> tags, links, people with roles, archiving, the web UI, settings, and
+> install / start / stop / uninstall with auto-launch. Everything else is
+> planned; see the [Roadmap](#roadmap).
+
+---
+
+## Table of Contents
+
+- [Goals and Non-Goals](#goals-and-non-goals)
+- [Installation](#installation)
+- [Command-Line Interface](#command-line-interface)
+- [Concepts](#concepts)
+- [Data Storage](#data-storage)
+- [Integrations](#integrations)
+  - [Secrets](#secrets)
+  - [Links](#links)
+  - [JIRA](#jira)
+  - [Slack](#slack)
+  - [Calendar (Outlook)](#calendar-outlook)
+  - [AI Agents](#ai-agents)
+- [Todos](#todos)
+- [Meetings](#meetings)
+- [Project Check-ins](#project-check-ins)
+- [Web UI](#web-ui)
+- [Configuration](#configuration)
+- [Updating](#updating)
+- [Uninstalling](#uninstalling)
+- [Architecture](#architecture)
+- [Roadmap](#roadmap)
+- [Open Questions](#open-questions)
+- [Development](#development)
+- [License](#license)
+
+---
+
+## Goals and Non-Goals
+
+### Goals
+
+- **Track many small projects** in parallel without losing track of people,
+  meetings, links, and open todos.
+- **Plain files as the source of truth.** All data lives as Markdown files in a
+  folder structure you control (e.g. an Obsidian vault or a subfolder of one).
+- **Zero external dependencies.** No database, no cache server, no separate web
+  server, no runtime. One binary.
+- **Local and single-user.** Runs on `localhost`; no authentication needed.
+- **Smart links.** JIRA and Slack links fetch live information, and Slack
+  threads turn into todos.
+- **Optional AI.** Summaries and smarter todo extraction when an AI agent is
+  configured; sensible plain-text fallbacks when not.
+
+### Non-Goals
+
+- Multi-user collaboration, sharing, or hosting Medusa on a server.
+- Replacing JIRA, Slack, or Outlook. Medusa links to and reads from them; it is
+  not the system of record for tickets, chats, or calendars.
+- Heavy project management (Gantt charts, resource planning, budgets).
+
+---
+
+## Installation
+
+Install with a single command (Linux and macOS):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mpetersen/medusa/main/install.sh | bash
+```
+
+The installer:
+
+1. Detects OS and CPU architecture and downloads the matching release binary
+   from GitHub Releases (with checksum verification).
+2. Installs everything into `~/.medusa`:
+   ```
+   ~/.medusa/
+   ├── bin/medusa          # the binary
+   ├── config.toml         # configuration (managed through the web UI)
+   ├── secrets/            # API tokens (file permissions 0600)
+   ├── medusa.env          # optional environment variables (e.g. secrets)
+   ├── index/              # optional derived index files (safe to delete)
+   └── logs/               # log files
+   ```
+3. Adds `~/.medusa/bin` to your `PATH` (via a symlink in `~/.local/bin` or a
+   shell profile entry).
+4. Registers Medusa to **auto-launch on login**:
+   - Linux: systemd user service (`~/.config/systemd/user/medusa.service`)
+   - macOS: LaunchAgent (`~/Library/LaunchAgents/com.github.mpetersen.medusa.plist`)
+5. Starts Medusa and prints the URL, e.g. `http://localhost:4567`.
+
+On first launch, the web UI walks you through the initial setup: choosing the
+root folder (e.g. your Obsidian vault), and optionally connecting JIRA, Slack,
+your Outlook calendar, and an AI agent.
+
+---
+
+## Command-Line Interface
+
+The CLI is deliberately minimal. Everything else is configured in the web UI.
+
+| Command            | Description                                                        |
+| ------------------ | ------------------------------------------------------------------ |
+| `medusa start`     | Start Medusa in the background (via the OS service if registered). |
+| `medusa stop`      | Stop the running Medusa instance.                                  |
+| `medusa uninstall` | Stop Medusa, remove the auto-launch entry, and delete `~/.medusa`. |
+
+Two more commands are used internally: `medusa serve` runs the server in the
+foreground (this is what systemd/launchd execute), and `medusa install` sets up
+`~/.medusa`, auto-launch and the `PATH` link (run by `install.sh`).
+
+Medusa never deletes your Markdown project files — those live in your root
+folder, not in `~/.medusa`.
+
+---
+
+## Concepts
+
+### Project
+
+A project is a **directory** containing a `project.md` file. Each project has:
+
+- **Title**
+- **Description**
+- **Status** (e.g. `active`, `on-hold`)
+- **Tags** — to find related projects across different folders
+- **Links** — wiki pages (architecture, requirements, …), JIRA, Slack, and any
+  other URL
+- **People with roles** — e.g. architect, product manager, program manager
+  (the set of roles is configurable)
+- **Meetings** — one-off or recurring, created in Medusa or organized by others
+- **Todos** — manual or derived from Slack and meetings
+- **Check-in history** — periodic status updates
+
+### Groups (Folder Hierarchy)
+
+Projects can be grouped by nesting them in folders. Any folder that does **not**
+contain a `project.md` is a group. Groups can be nested arbitrarily:
+
+```
+Projects/
+├── Platform/
+│   ├── Auth Migration/
+│   │   └── project.md
+│   └── Logging Revamp/
+│       └── project.md
+└── Customer/
+    └── ACME Onboarding/
+        └── project.md
+```
+
+### Tags
+
+Tags cut across the folder hierarchy. A project in `Platform/` and one in
+`Customer/` can both be tagged `#security` and show up together in search and
+filtered views. Tags use Obsidian-compatible syntax.
+
+### Archived Projects
+
+Archiving a project **moves its directory into a configurable archive folder**
+(default: `_Archive/` below the root folder), keeping its group path, e.g.
+`Platform/Auth Migration/` → `_Archive/Platform/Auth Migration/`.
+
+Archived projects are:
+
+- excluded from search and default views,
+- not monitored (no JIRA polling, no Slack monitoring, no meeting tracking, no
+  check-ins).
+
+They can be viewed in a separate "Archive" view. Un-archiving moves the project
+back to its original location.
+
+---
+
+## Data Storage
+
+### Root Folder
+
+Medusa reads and writes Markdown below one configurable root folder, e.g.
+`~/Obsidian/Work/Projects`. On startup, Medusa scans the root folder recursively
+and loads all projects. Configurable **ignore patterns** let you skip
+subdirectories (e.g. `.obsidian`, `templates`, `attachments`). The archive
+folder is not scanned for active projects.
+
+Medusa watches the folder for changes, so edits made in Obsidian or any other
+editor are picked up while Medusa is running.
+
+### File Layout per Project
+
+```
+Auth Migration/
+├── project.md               # metadata, description, links, people
+├── todos.md                 # todo list
+├── meetings/                # one file per meeting series or one-off meeting
+│   ├── Weekly Sync.md
+│   ├── PM Check-in.md
+│   └── 2026-12-03 Kickoff.md
+├── checkins/
+│   └── 2026-12-15.md        # periodic check-in answers
+└── slack/
+    └── <thread-id>.md       # captured thread summaries
+```
+
+### `project.md` Example
+
+Structured data lives in YAML front matter (readable by Obsidian's Properties
+and Dataview); free text lives in the body.
+
+```markdown
+---
+title: Auth Migration
+status: active
+tags: [security, platform]
+people:
+  - name: Jane Doe
+    email: jane.doe@example.com
+    role: architect
+    slack: U012ABCDEF
+    jira: 5b10ac8d82e05b22cc7d4ef5
+  - name: John Smith
+    email: john.smith@example.com
+    role: product-manager
+links:
+  - title: Architecture
+    url: https://wiki.example.com/display/ARCH/Auth+Migration
+    kind: wiki
+  - title: Epic
+    url: https://example.atlassian.net/browse/AUTH-123
+    kind: jira
+  - title: Kickoff thread
+    url: https://example.slack.com/archives/C0123/p1700000000000000
+    kind: slack
+    monitor: true
+checkin:
+  interval: weekly
+---
+
+# Auth Migration
+
+Move all internal services from the legacy auth server to Okta.
+```
+
+### Meeting File Example
+
+There is **one file per recurring meeting series** (and one per one-off
+meeting). Every occurrence is tracked individually, because in practice dates
+and times shift from week to week. Each occurrence has its own section with its
+actual time, status, notes, and action items.
+
+```markdown
+---
+title: PM Check-in
+kind: checkin            # checkin | sync | one-off | external
+cadence: weekly
+attendees:
+  roles: [product-manager]
+  people: [jane.doe@example.com]
+organizer: me            # "me" or the email of an external organizer
+calendar_uid: 040000008200E00074C5B7101A82E008...   # links to the Outlook event
+---
+
+## 2026-12-17 14:00 — moved from 2026-12-16 10:00
+Status: held
+
+- Discussed rollout plan for team B.
+- [ ] Send updated timeline to John 📅 2026-12-19
+
+## 2026-12-10 10:00
+Status: cancelled
+```
+
+### `todos.md` Example
+
+Todos use Obsidian-compatible task syntax, so they also work with the Obsidian
+Tasks plugin:
+
+```markdown
+- [ ] Review token rotation proposal 📅 2026-12-22 #slack ^slack-1700000123
+  > Jane: @moritz can you review the token rotation proposal?
+  > [Thread](https://example.slack.com/archives/C0123/p1700000000000000)
+- [x] Schedule kickoff ✅ 2026-12-02
+```
+
+### Index
+
+If needed for performance (e.g. full-text search, people directory cache),
+Medusa may build an index in `~/.medusa/index/`. The index is **derived data
+only**: it can be deleted at any time and is rebuilt from the Markdown files
+and the integrations.
+
+---
+
+## Integrations
+
+All integrations are optional and configured in the web UI.
+
+### Secrets
+
+Secrets (API tokens) are resolved in this order:
+
+1. **Environment variable** — a setting can reference a variable by name, e.g.
+   `token_env = "MEDUSA_SLACK_TOKEN"`.
+2. **Secrets file** — `~/.medusa/secrets/<name>`, file permissions `0600`.
+   This is the default when you enter a token in the web UI.
+
+Because Medusa is launched on login by systemd/launchd, it does **not** see
+variables exported in your shell profile (`.bashrc`, `.zshrc`). To make
+environment variables available, put them into `~/.medusa/medusa.env`
+(`KEY=value` lines, `0600`), which Medusa loads at startup. When started with
+`medusa start` from a shell, the shell's environment is used as well.
+
+More sophisticated storage (macOS Keychain, Linux Secret Service) may follow
+later.
+
+### Links
+
+Every link is clickable and opens in the default browser. Links are typed
+(`wiki`, `jira`, `slack`, `other`), detected automatically from the URL where
+possible. JIRA and Slack links are "intelligent" — see below.
+
+### JIRA
+
+- For each JIRA link, Medusa fetches the issue **status** and a configurable
+  set of other fields (e.g. assignee, priority, fix version, due date).
+- Fields are shown next to the link in the UI and refreshed periodically.
+- Authentication via API token (Jira Cloud) or personal access token (Jira
+  Server/Data Center).
+- Also a source for **people autocomplete** (JIRA user search).
+
+### Slack
+
+- Slack thread links can be **monitored** (at least once per day, interval
+  configurable).
+- Medusa creates **todos** from:
+  - `@`-mentions of you in the thread,
+  - configurable **reactions** you add to a message (e.g. 👀 `:eyes:` → add to
+    todo list).
+- Without AI, a todo contains the text of the triggering message plus the top
+  (parent) message of the thread, and a link back to the thread.
+- With AI, threads in which you are mentioned are **summarized**, and links
+  mentioned in the thread are extracted as quick links.
+- Also a source for **people autocomplete** (workspace user list).
+
+**Authentication:** a Slack **user token** (`xoxp-…`) with read-only scopes:
+`channels:history`, `groups:history`, `im:history`, `mpim:history`,
+`reactions:read`, `search:read`, `users:read`, `users:read.email`.
+
+You can **reuse an existing token**, e.g. one you already created for a Slack
+MCP server, as long as it is a user token with these scopes. On setup, Medusa
+calls `auth.test`, shows which scopes the token has, and lists any that are
+missing. Bot tokens (`xoxb-…`) are not sufficient: they only see channels the
+bot was added to and do not act as you. Browser session tokens (`xoxc-…`/
+`xoxd-…`) are not supported.
+
+### Calendar (Outlook)
+
+Coordinating meetings is one of the main pain points Medusa addresses. The first
+version deliberately **avoids a Microsoft Graph / M365 integration** (and with
+it Entra ID app registration and Okta-backed OAuth). Instead, it relies on
+standard calendar mechanisms:
+
+**Medusa → Outlook (scheduling):**
+
+- When you schedule a meeting in Medusa (with a person, a role, or several
+  people from the project), Medusa opens a **pre-filled Outlook meeting form**
+  (Outlook deep link; `.ics` file as fallback) with subject, attendees, proposed
+  time, recurrence hint, and a body containing a Medusa marker that links the
+  event to the project.
+- You send the invitation from Outlook. Because it is a real Outlook meeting,
+  attendees can **accept, decline, or propose a new time** as usual, and you can
+  use Outlook's Scheduling Assistant to find a slot and move occurrences around.
+
+**Outlook → Medusa (tracking):**
+
+- Medusa reads your Outlook calendar through an **ICS feed URL published from
+  Outlook** ("Publish calendar" in Outlook settings), polled periodically.
+- Every occurrence is tracked: moved, rescheduled, and cancelled occurrences
+  are recorded in the meeting file.
+- Meetings created via Medusa are matched to their project by the marker.
+- **External meetings** (organized by others) appear in an **"Unassigned
+  meetings" inbox** in Medusa. Assign them to a project — optionally as part of
+  an existing meeting series — with one click. Rules (e.g. subject contains
+  "Auth Migration", organizer is Jane) can assign recurring external meetings
+  automatically.
+
+**Medusa calendar feed (optional):** Medusa also serves
+`http://localhost:<port>/calendar.ics` containing Medusa-only items (todo due
+dates, check-in reminders). Note: subscribed calendars are read-only, cannot
+send invitations, and Outlook on the web/new Outlook fetch subscriptions from
+Microsoft's servers, which cannot reach `localhost` — so this feed only works
+with clients that fetch locally.
+
+**People autocomplete:** people are looked up from **JIRA and Slack** users
+(name, email, IDs), cached in `~/.medusa/index/`. No directory/Graph access is
+needed.
+
+A full Microsoft Graph integration (directory search, true two-way calendar
+sync, RSVP status of attendees) may be added later.
+
+### AI Agents
+
+Medusa can delegate text work to an AI agent. Supported backends
+(configurable, one active at a time):
+
+- **Claude** (Anthropic API or the local `claude` CLI)
+- **GitHub Copilot** / GitHub Models
+- **Local models** via an OpenAI-compatible endpoint (e.g. Ollama, LM Studio,
+  llama.cpp server)
+
+Used for:
+
+- Summarizing Slack threads in which you are mentioned.
+- Extracting quick links and action items from threads.
+- Turning check-in answers into concise status summaries (optional).
+
+If no AI is configured, Medusa falls back to plain text: no summaries, and todos
+contain the raw message text plus the thread's top message.
+
+---
+
+## Todos
+
+- Todos belong to a project (or to a global inbox if they cannot be assigned).
+- Sources: manual entry, Slack mentions, Slack reactions, meeting action items,
+  check-ins.
+- Each todo links back to its source (Slack thread, meeting note, check-in).
+- Todos can have a due date and be completed in the web UI or directly in
+  Obsidian.
+- A global todo view aggregates todos across all active projects.
+
+---
+
+## Meetings
+
+- Meetings can be with an individual person, with everyone holding a given
+  **role**, or with multiple people.
+- **One-off** or **recurring** (e.g. weekly, bi-weekly, monthly).
+- A project can have **multiple recurring meetings**, e.g. separate check-in
+  meetings with the architect, the product manager, and a group of
+  stakeholders.
+- **Every occurrence is tracked individually**: its actual date and time,
+  whether it was moved, held, or cancelled, plus notes and action items.
+- Meetings organized by others can be **assigned to projects** (see
+  [Calendar](#calendar-outlook)).
+- Action items from meeting notes become todos.
+- Medusa highlights recurring meetings whose occurrences were repeatedly
+  cancelled or not rescheduled.
+
+---
+
+## Project Check-ins
+
+Medusa periodically asks you about each active project (interval configurable
+per project, e.g. weekly):
+
+- What is the current progress and state?
+- Did the regular meetings take place? (pre-filled from the calendar feed)
+- Are there new action items or todos?
+
+Prompts appear **in the web UI** and as **desktop notifications**. Answers are
+stored as Markdown in `checkins/` and shown as a timeline in the project view.
+Projects without recent check-ins are highlighted.
+
+---
+
+## Web UI
+
+The web UI is served by the Medusa binary itself (assets embedded in the
+binary) at `http://localhost:<port>`.
+
+Main views:
+
+- **Dashboard** — projects needing attention, open todos, upcoming meetings,
+  pending check-ins.
+- **Projects** — tree view by folder, filter by tag and status, full-text
+  search.
+- **Project detail** — description, people, links with live JIRA/Slack info,
+  meetings, todos, check-in history.
+- **Todos** — all todos across projects.
+- **Meetings** — upcoming occurrences across projects and the "Unassigned
+  meetings" inbox.
+- **Archive** — archived projects.
+- **Settings** — root folder, ignore patterns, port, auto-launch, integrations,
+  AI backend, polling intervals, roles, update.
+
+Planned later: urgent projects, overdue projects, and other attention views
+(to be specified).
+
+---
+
+## Configuration
+
+All configuration is done in the web UI and persisted to
+`~/.medusa/config.toml`. Example:
+
+```toml
+port = 4567
+autostart = true
+
+[storage]
+root = "~/Obsidian/Work/Projects"
+ignore = [".obsidian", "templates", "attachments"]
+archive_folder = "_Archive"
+
+[roles]
+available = ["architect", "product-manager", "program-manager"]
+
+[jira]
+base_url = "https://example.atlassian.net"
+fields = ["status", "assignee", "priority", "duedate"]
+refresh_interval = "1h"
+token_env = "MEDUSA_JIRA_TOKEN"   # optional; otherwise ~/.medusa/secrets/jira
+
+[slack]
+workspace = "example"
+poll_interval = "4h"
+todo_reactions = ["eyes"]
+
+[calendar]
+ics_url_env = "MEDUSA_OUTLOOK_ICS_URL"   # published Outlook calendar
+poll_interval = "15m"
+
+[notifications]
+desktop = true
+
+[ai]
+backend = "claude"   # "claude" | "github" | "openai-compatible" | "none"
+model = "claude-sonnet-5-5"
+# endpoint = "http://localhost:11434/v1"   # for local models
+```
+
+---
+
+## Updating
+
+The web UI checks GitHub Releases for new versions and shows a notification.
+Clicking **Update** downloads the new binary, verifies its checksum, replaces
+`~/.medusa/bin/medusa`, and restarts the service. The current version is
+visible in Settings.
+
+---
+
+## Uninstalling
+
+```bash
+medusa uninstall
+```
+
+Stops Medusa, removes the auto-launch entry, removes the `PATH` entry, and
+deletes `~/.medusa` (after confirmation). Your Markdown files in the root
+folder are **not** touched.
+
+---
+
+## Architecture
+
+- **Language:** Rust, single statically linked binary.
+- **Web server:** embedded HTTP server (e.g. `axum`), bound to `127.0.0.1`
+  only.
+- **Frontend:** static assets embedded into the binary at build time.
+- **Storage:** Markdown + YAML front matter in the root folder; file watcher for
+  external changes.
+- **Background jobs:** in-process scheduler for JIRA refresh, Slack polling,
+  calendar feed polling, and check-in reminders. No external queue or cron.
+- **Notifications:** in-app and desktop notifications.
+- **Platforms:** Linux and macOS.
+
+---
+
+## Roadmap
+
+1. **MVP:** project model, Markdown storage, folder groups, tags, links,
+   archiving, web UI, install/start/stop/uninstall, auto-launch.
+2. **Todos and check-ins.**
+3. **JIRA integration** (incl. people autocomplete).
+4. **Slack monitoring** and todo extraction (incl. people autocomplete).
+5. **Calendar:** scheduling via Outlook deep links, tracking via published ICS
+   feed, unassigned-meetings inbox.
+6. **AI agents** for summaries.
+7. **Attention views:** urgent and overdue projects.
+8. **In-app updates.**
+9. **Later:** Microsoft Graph integration, OS keychain for secrets.
+
+---
+
+## Open Questions
+
+- **Outlook calendar publishing:** is "Publish calendar" with full details
+  allowed by our tenant policy? If not, alternatives are a periodic `.ics`
+  export or (later) Microsoft Graph.
+- **Outlook deep links:** which Outlook client is used (web, new Outlook,
+  classic)? This determines how the pre-filled meeting form is opened and
+  whether recurrence can be pre-filled.
+- **Definitions for "urgent" and "overdue" projects:** to be specified.
+
+---
+
+## Development
+
+```bash
+cargo test                        # unit tests
+cargo run -- serve                # run in the foreground on the configured port
+MEDUSA_HOME=/tmp/medusa-dev cargo run -- serve   # use a separate config/home
+```
+
+- The web UI lives in `web/` (plain HTML/CSS/JS, no build step) and is
+  embedded into the binary at compile time.
+- The server binds to `127.0.0.1` only. Requests must use a loopback `Host`
+  header, and state-changing requests must be same-origin JSON requests (DNS
+  rebinding and CSRF protection for the unauthenticated local API).
+- Releases are built by GitHub Actions when a `v*` tag matching the version in
+  `Cargo.toml` is pushed. `install.sh` honours `MEDUSA_VERSION` (install a
+  specific tag), `MEDUSA_HOME`, and `MEDUSA_DOWNLOAD_URL` (alternative download
+  location, e.g. for testing).
+
+---
+
+## License
+
+See [LICENSE](LICENSE).
