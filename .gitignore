@@ -1,0 +1,8 @@
+
+# TokenSave semantic graph data
+.tokensave/
+
+
+# Added by cargo
+
+/target

@@ -1,0 +1,162 @@
+//! Medusa configuration, persisted to `~/.medusa/config.toml`.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::paths::{MedusaHome, expand_tilde, write_atomic};
+
+pub const DEFAULT_PORT: u16 = 4567;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub port: u16,
+    pub autostart: bool,
+    pub storage: StorageConfig,
+    pub roles: RolesConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Root folder containing all projects. Empty means "not configured yet".
+    pub root: String,
+    /// Directory names or relative paths (simple `*` globs) to skip while scanning.
+    pub ignore: Vec<String>,
+    /// Folder below the root that holds archived projects.
+    pub archive_folder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RolesConfig {
+    pub available: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            autostart: true,
+            storage: StorageConfig::default(),
+            roles: RolesConfig::default(),
+        }
+    }
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            root: String::new(),
+            ignore: vec![
+                ".obsidian".into(),
+                ".trash".into(),
+                "templates".into(),
+                "attachments".into(),
+            ],
+            archive_folder: "_Archive".into(),
+        }
+    }
+}
+
+impl Default for RolesConfig {
+    fn default() -> Self {
+        Self {
+            available: vec![
+                "architect".into(),
+                "product-manager".into(),
+                "program-manager".into(),
+            ],
+        }
+    }
+}
+
+impl Config {
+    /// Loads the configuration, falling back to defaults if the file does not exist.
+    pub fn load(home: &MedusaHome) -> Result<Self> {
+        let path = home.config_file();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn save(&self, home: &MedusaHome) -> Result<()> {
+        let text = toml::to_string_pretty(self).context("serializing configuration")?;
+        write_atomic(&home.config_file(), text.as_bytes())
+    }
+
+    /// The configured root folder, with `~` expanded. `None` if not configured.
+    pub fn root_path(&self) -> Option<PathBuf> {
+        let root = self.storage.root.trim();
+        (!root.is_empty()).then(|| expand_tilde(root))
+    }
+
+    /// Checks invariants before a configuration is saved.
+    pub fn validate(&self) -> Result<()> {
+        if self.port < 1024 {
+            bail!("port must be 1024 or higher");
+        }
+        let archive = self.storage.archive_folder.trim();
+        if archive.is_empty() || archive.contains(['/', '\\']) || archive == "." || archive == ".." {
+            bail!("archive folder must be a single folder name");
+        }
+        if let Some(root) = self.root_path() {
+            if !root.is_absolute() {
+                bail!("root folder must be an absolute path (or start with ~/)");
+            }
+            if !root.is_dir() {
+                bail!("root folder {} does not exist", root.display());
+            }
+        }
+        if self.roles.available.iter().any(|r| r.trim().is_empty()) {
+            bail!("roles must not be empty");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_yields_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load(&MedusaHome::at(dir.path())).unwrap();
+        assert_eq!(config, Config::default());
+        assert!(config.root_path().is_none());
+    }
+
+    #[test]
+    fn roundtrip_and_partial_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = MedusaHome::at(dir.path());
+        std::fs::write(home.config_file(), "port = 5000\n[storage]\nroot = \"/tmp\"\n").unwrap();
+        let mut config = Config::load(&home).unwrap();
+        assert_eq!(config.port, 5000);
+        assert_eq!(config.storage.archive_folder, "_Archive");
+        config.autostart = false;
+        config.save(&home).unwrap();
+        assert_eq!(Config::load(&home).unwrap(), config);
+    }
+
+    #[test]
+    fn validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.root = dir.path().display().to_string();
+        config.validate().unwrap();
+        config.storage.archive_folder = "a/b".into();
+        assert!(config.validate().is_err());
+        config.storage.archive_folder = "_Archive".into();
+        config.storage.root = "relative".into();
+        assert!(config.validate().is_err());
+        config.storage.root = String::new();
+        config.port = 80;
+        assert!(config.validate().is_err());
+    }
+}
