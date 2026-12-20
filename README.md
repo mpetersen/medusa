@@ -317,7 +317,8 @@ and `## Links`); todos of a link live below that link (see [Links](#links)):
 
 `created` is set when the todo is added and `done:` when it is checked off;
 `due` is optional. Other `key: value` attributes in the parentheses are kept.
-Medusa orders todos by creation date.
+Todos keep the order you give them (drag and drop in the web UI); new todos
+are added at the end.
 
 ### Index
 
@@ -374,9 +375,9 @@ above):
   `- [ ] text (created: 2026-12-15, due: 2026-12-22)`. `created` is set when
   the todo is added, `done:` when it is checked off. `due` is optional.
   Lines indented below a todo are kept as notes.
-- Medusa writes links grouped by kind (wiki, JIRA, Slack, other) and todos
-  ordered by creation date, and re-sorts after every edit. The section is
-  always written last, after the description and `## Todos`.
+- Medusa writes links grouped by kind (wiki, JIRA, Slack, other); within a
+  kind, and for todos, your order is kept (drag and drop in the web UI). The
+  section is always written last, after the description and `## Todos`.
 
 In the web UI, links are grouped by kind. Todos are shown below their link;
 clicking a todo turns it into a small form (text, due date), the checkbox
@@ -608,7 +609,10 @@ Main views:
 - **Project detail** — description, people, links with live JIRA/Slack info,
   dates, meetings, todos, check-in history. Every field is edited in place:
   click it, change it, and it is saved when you press Enter or click
-  elsewhere (Esc cancels). Archived projects are read-only.
+  elsewhere (Esc cancels). Links (within their kind), people and todos are
+  reordered by drag and drop (grip on the left; ↑/↓ on a focused grip);
+  dates are always chronological, projects and groups alphabetical.
+  Archived projects are read-only.
 - **Todos** — all todos across projects.
 - **Meetings** — upcoming occurrences across projects and the "Unassigned
   meetings" inbox.

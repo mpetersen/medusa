@@ -623,9 +623,10 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
             )));
         }
     }
-    // Chronological, so the file reads like a timeline (stable for equal dates).
+    // Dates are chronological (stable for equal dates), so the file reads like
+    // a timeline. People and todos keep the user's order (drag and drop in
+    // the UI); links are grouped by kind, keeping the user's order within one.
     input.dates.sort_by(|a, b| a.date.cmp(&b.date));
-    // Links grouped by kind (stable).
     input.links.sort_by_key(|l| kind_rank(&l.kind));
     input.description = input.description.trim().replace("\r\n", "\n");
     Ok(input)
@@ -770,7 +771,7 @@ pub fn fill_input_links(links: &mut [LinkDto], lookup: &LinkLookup<'_>) {
 }
 
 /// Normalizes todos from the UI: drops empty ones, fills in the created and
-/// completed dates, validates dates, and orders them by creation date (stable).
+/// completed dates, and validates dates. The order is kept.
 fn clean_todos(todos: &mut Vec<TodoDto>) -> Result<()> {
     todos.retain(|t| !t.text.trim().is_empty());
     for todo in todos.iter_mut() {
@@ -799,7 +800,6 @@ fn clean_todos(todos: &mut Vec<TodoDto>) -> Result<()> {
             }
         }
     }
-    todos.sort_by(|a, b| a.created.cmp(&b.created));
     Ok(())
 }
 
@@ -1251,7 +1251,8 @@ mod tests {
             "{text}"
         );
 
-        // Links are grouped by kind, todos ordered by created date.
+        // Links are grouped by kind (keeping their order within a kind);
+        // todos keep their order.
         let mut upd = input("X", "");
         upd.links = vec![
             LinkDto {
@@ -1277,7 +1278,7 @@ mod tests {
         let p = s.update("X", upd).unwrap();
         let kinds: Vec<_> = p.links.iter().map(|l| l.kind.as_str()).collect();
         assert_eq!(kinds, vec!["wiki", "jira", "other"]);
-        assert_eq!(p.links[0].todos[0].text, "earlier");
+        assert_eq!(p.links[0].todos[0].text, "later");
 
         let mut bad = input("Y", "");
         bad.links = vec![LinkDto {
@@ -1306,13 +1307,14 @@ mod tests {
             url: "https://wiki.acme.com/x".into(),
             ..Default::default()
         }];
+        // The order is the user's (not sorted by date).
         new.todos = vec![
-            todo("later", "2026-12-21"),
-            todo(" ", ""),
             TodoDto {
                 due: "2027-01-08".into(),
                 ..todo("earlier", "2026-12-01")
             },
+            todo(" ", ""),
+            todo("later", "2026-12-21"),
         ];
         let p = s.create(new).unwrap();
         let texts: Vec<_> = p.todos.iter().map(|t| t.text.as_str()).collect();

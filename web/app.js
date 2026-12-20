@@ -176,6 +176,108 @@ function onPointerOutside(el, fn) {
   return () => document.removeEventListener("pointerdown", handler, true);
 }
 
+/**
+ * Drag-and-drop reordering of the rows of `list`: its direct `li` children
+ * with a `sortItem` (the data item). Rows are dragged by their
+ * `.drag-handle`; a focused handle also moves its row with ↑/↓. Nested
+ * sortable lists (e.g. the todos of a link) work independently.
+ * - `canSwap(a, b)`: whether `a` may be placed next to `b` (e.g. same group).
+ * - `moved(item, target, after)`: updates the data; the row is moved here.
+ */
+function makeSortable(list, { moved, canSwap = () => true }) {
+  let dragged = null;
+  let target = null;
+  const isRow = (li) => li instanceof HTMLElement && li.parentElement === list && li.sortItem != null;
+  // The row of `list` that contains `node` (climbing out of nested lists).
+  const rowOf = (node) => {
+    let li = node instanceof Element ? node.closest("li") : null;
+    while (li && li.parentElement !== list) li = li.parentElement?.closest("li") || null;
+    return isRow(li) ? li : null;
+  };
+  const clear = () => {
+    target?.li.classList.remove("drop-before", "drop-after");
+    target = null;
+  };
+  const move = (li, other, after) => {
+    if (after) other.after(li);
+    else other.before(li);
+    moved(li.sortItem, other.sortItem, after);
+  };
+
+  list.addEventListener("pointerdown", (e) => {
+    const handle = e.target instanceof Element ? e.target.closest(".drag-handle") : null;
+    const li = handle?.closest("li");
+    if (isRow(li)) li.draggable = true;
+  });
+  list.addEventListener("pointerup", (e) => {
+    const li = e.target instanceof Element ? e.target.closest("li") : null;
+    if (isRow(li) && li !== dragged) li.draggable = false;
+  });
+  list.addEventListener("dragstart", (e) => {
+    if (!isRow(e.target)) return;
+    e.stopPropagation();
+    dragged = e.target;
+    dragged.classList.add("dragging");
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", "");
+  });
+  list.addEventListener("dragover", (e) => {
+    if (!dragged) return;
+    const li = rowOf(e.target);
+    if (!li || li === dragged || !canSwap(dragged.sortItem, li.sortItem)) {
+      clear();
+      return; // no preventDefault: not a drop target
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const box = li.getBoundingClientRect();
+    const after = e.clientY > box.top + box.height / 2;
+    if (target?.li !== li || target.after !== after) {
+      clear();
+      li.classList.add(after ? "drop-after" : "drop-before");
+      target = { li, after };
+    }
+  });
+  list.addEventListener("drop", (e) => {
+    if (!dragged) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (target) move(dragged, target.li, target.after);
+  });
+  list.addEventListener("dragend", () => {
+    if (dragged) {
+      dragged.classList.remove("dragging");
+      dragged.draggable = false;
+    }
+    dragged = null;
+    clear();
+  });
+  list.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    const handle = e.target instanceof Element ? e.target.closest(".drag-handle") : null;
+    const li = handle?.closest("li");
+    if (!isRow(li)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const up = e.key === "ArrowUp";
+    let other = up ? li.previousElementSibling : li.nextElementSibling;
+    while (other && !isRow(other)) other = up ? other.previousElementSibling : other.nextElementSibling;
+    if (!other || !canSwap(li.sortItem, other.sortItem)) return;
+    move(li, other, !up);
+    handle.focus();
+  });
+}
+
+/** The grip to drag a row by (see `makeSortable`). */
+function dragHandle(noun) {
+  // A span, not a button: Firefox does not start drags on buttons.
+  return h(
+    "span",
+    { class: "drag-handle", role: "button", tabindex: 0, title: `Drag to reorder (or ↑/↓)`, "aria-label": `Move ${noun}` },
+    "⠿",
+  );
+}
+
 /** Grows a textarea with its content. */
 function autosize(ta) {
   const fit = () => {
@@ -232,13 +334,6 @@ function todayIso() {
   const t = new Date();
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
 }
-
-/** Todos in the order they were created (stable for equal dates). */
-const sortTodos = (todos) =>
-  todos
-    .map((t, i) => [t, i])
-    .sort((a, b) => (a[0].created || "9999").localeCompare(b[0].created || "9999") || a[1] - b[1])
-    .map(([t]) => t);
 
 const openTodoCount = (p) =>
   [p.todos || [], ...p.links.map((l) => l.todos || [])].reduce((n, todos) => n + todos.filter((t) => !t.done).length, 0);
@@ -859,7 +954,7 @@ async function viewProject(id) {
         // opening its own form) may already have detached the target.
         const path = e.composedPath();
         const inside = path.slice(0, path.indexOf(wrap));
-        const interactive = inside.some((n) => n instanceof Element && n.matches("a, button, select, input, textarea, .todos"));
+        const interactive = inside.some((n) => n instanceof Element && n.matches("a, button, select, input, textarea, .todos, .drag-handle"));
         if (!wrap.classList.contains("editing") && !interactive) wrap.open();
       });
       wrap.addEventListener("keydown", (e) => {
@@ -1091,6 +1186,7 @@ async function viewProject(id) {
    *       actions(item, row) (optional): extra buttons shown before edit/remove;
    *       `row()` returns the row element (not available while the view is first
    *       rendered, so only call it from event handlers),
+   *       sortable (default true): rows can be reordered by drag and drop,
    *       groups (optional): { of(item) -> key, label(key), order: [key] } shows items
    *       grouped under headings (display only; the stored order is kept)
    */
@@ -1110,6 +1206,7 @@ async function viewProject(id) {
         () =>
           current
             ? [
+                readOnly || opts.sortable === false ? null : dragHandle(opts.noun),
                 opts.view(current),
                 opts.actions ? opts.actions(current, () => li) : null,
                 readOnly
@@ -1180,6 +1277,8 @@ async function viewProject(id) {
           });
         },
       );
+      // The data item of the row, for drag and drop (null while a new row is edited).
+      Object.defineProperty(li, "sortItem", { get: () => current });
       return li;
     }
 
@@ -1202,6 +1301,18 @@ async function viewProject(id) {
       for (const item of p[opts.key]) ul.append(row(item));
     }
     refreshEmpty();
+    if (!readOnly && opts.sortable !== false) {
+      makeSortable(ul, {
+        // Links stay grouped by kind: they are reordered within their group.
+        canSwap: (a, b) => !opts.groups || opts.groups.of(a) === opts.groups.of(b),
+        moved: (item, target, after) => {
+          const items = p[opts.key].filter((x) => x !== item);
+          items.splice(items.indexOf(target) + (after ? 1 : 0), 0, item);
+          p[opts.key] = items;
+          save();
+        },
+      });
+    }
     const addButton = readOnly
       ? null
       : h(
@@ -1402,7 +1513,7 @@ async function viewProject(id) {
     let editing = null; // a todo, "new", or null
 
     const change = (todos) => {
-      owner.todos = sortTodos(todos);
+      owner.todos = todos;
       save();
     };
 
@@ -1473,7 +1584,7 @@ async function viewProject(id) {
           tabindex: readOnly ? null : 0,
           title: readOnly ? null : "Click to edit this todo",
           onclick: (e) => {
-            if (!e.target.closest("input, button, a")) startEditing(t);
+            if (!e.target.closest("input, button, a, .drag-handle")) startEditing(t);
           },
           onkeydown: (e) => {
             if (e.target === li && e.key === "Enter") {
@@ -1482,6 +1593,7 @@ async function viewProject(id) {
             }
           },
         },
+        readOnly ? null : dragHandle("todo"),
         h("input", {
           type: "checkbox",
           checked: t.done,
@@ -1528,13 +1640,24 @@ async function viewProject(id) {
               "✕",
             ),
       );
+      li.sortItem = t;
       return li;
     }
 
     function render() {
-      const items = sortTodos(owner.todos).map(row);
+      const items = owner.todos.map(row);
       if (editing === "new") items.push(editor(null));
-      const nodes = items.length ? [h("ul", { class: "todo-list" }, items)] : [];
+      const list = h("ul", { class: "todo-list" }, items);
+      if (!readOnly) {
+        makeSortable(list, {
+          moved: (item, target, after) => {
+            const todos = owner.todos.filter((x) => x !== item);
+            todos.splice(todos.indexOf(target) + (after ? 1 : 0), 0, item);
+            change(todos);
+          },
+        });
+      }
+      const nodes = items.length ? [list] : [];
       if (!readOnly && editing !== "new") {
         nodes.push(h("button", { type: "button", class: "link-button add-todo reveal-action", onclick: () => startEditing("new") }, "+ Add todo"));
       }
@@ -1681,6 +1804,7 @@ async function viewProject(id) {
     return editableList({
       key: "dates",
       noun: "date",
+      sortable: false, // always chronological (sorted by the server)
       cls: "dates",
       empty: "No dates yet.",
       add: "+ Add date",
