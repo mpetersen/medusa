@@ -1,10 +1,12 @@
 mod config;
 mod links;
+mod markdown;
 mod paths;
 mod project;
 mod server;
 mod service;
 mod store;
+mod todos;
 
 use std::io::Write;
 

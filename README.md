@@ -201,8 +201,7 @@ editor are picked up while Medusa is running.
 
 ```
 Auth Migration/
-├── project.md               # metadata, people, description, links
-├── todos.md                 # todo list
+├── project.md               # metadata, people, description, todos, links
 ├── meetings/                # one file per meeting series or one-off meeting
 │   ├── Weekly Sync.md
 │   ├── PM Check-in.md
@@ -246,6 +245,10 @@ checkin:
 # Auth Migration
 
 Move all internal services from the legacy auth server to Okta.
+
+## Todos
+
+- [ ] Book the kickoff room (created: 2026-12-20, due: 2027-01-08)
 
 ## Links
 
@@ -292,17 +295,23 @@ Status: held
 Status: cancelled
 ```
 
-### `todos.md` Example
+### Todo Format
 
-Todos use Obsidian-compatible task syntax, so they also work with the Obsidian
-Tasks plugin:
+Todos are Markdown tasks with their dates in parentheses. The project's own
+todos live in the `## Todos` section of `project.md` (between the description
+and `## Links`); todos of a link live below that link (see [Links](#links)):
 
 ```markdown
-- [ ] Review token rotation proposal 📅 2026-12-22 #slack ^slack-1700000123
-  > Jane: @moritz can you review the token rotation proposal?
-  > [Thread](https://example.slack.com/archives/C0123/p1700000000000000)
-- [x] Schedule kickoff ✅ 2026-12-02
+## Todos
+
+- [ ] Book the kickoff room (created: 2026-12-20, due: 2027-01-08)
+  Lines indented below a todo are kept as notes.
+- [x] Draft the rollout plan (created: 2026-12-18, done: 2026-12-19)
 ```
+
+`created` is set when the todo is added and `done:` when it is checked off;
+`due` is optional. Other `key: value` attributes in the parentheses are kept.
+Medusa orders todos by creation date.
 
 ### Index
 
@@ -355,7 +364,7 @@ above):
   Lines indented below a todo are kept as notes.
 - Medusa writes links grouped by kind (wiki, JIRA, Slack, other) and todos
   ordered by creation date, and re-sorts after every edit. The section is
-  always written after the description.
+  always written last, after the description and `## Todos`.
 
 In the web UI, links are grouped by kind. Todos are shown below their link;
 clicking a todo turns it into a small form (text, due date), the checkbox
@@ -473,8 +482,10 @@ contain the raw message text plus the thread's top message.
 - Todos can have a due date and be completed in the web UI or directly in
   Obsidian.
 - Todos also have a created date.
-- Todos attached to a link live below that link in the `## Links` section of
-  `project.md` (see [Links](#links)); all other todos live in `todos.md`.
+- Todos live in `project.md`: the project's own todos in the `## Todos`
+  section, todos attached to a link below that link in `## Links` (see
+  [Todo Format](#todo-format)). On the project page they are shown below the
+  description, above the links.
 - A global todo view aggregates todos across all active projects.
 
 ---

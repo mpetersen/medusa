@@ -226,6 +226,9 @@ button.tag:hover { border-color: color-mix(in srgb, var(--accent) 40%, transpare
 .group:hover { background: var(--hover); }
 .group.selected { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
 .group .count { color: var(--muted); font-size: var(--fs-small); font-variant-numeric: tabular-nums; flex: none; }
+.status-dot { display: inline-block; width: 0.55rem; height: 0.55rem; border-radius: 999px; margin-right: 0.5rem; vertical-align: 0.05em; }
+.status-dot.status-active { background: var(--border-strong); }
+.status-dot.status-on-hold { background: var(--warn-text); opacity: 0.7; }
 
 .filters { display: flex; gap: 0.6rem; margin-bottom: 1.25rem; }
 .filters .search { flex: 1; }
@@ -381,10 +384,26 @@ button.tag:hover { border-color: color-mix(in srgb, var(--accent) 40%, transpare
 .item-main { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.35; }
 .item-title { font-weight: 550; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 a.item-title:hover { color: var(--accent-text); }
+.item-title-row { display: flex; align-items: baseline; gap: 0.45rem; min-width: 0; }
+.jira-key {
+  flex: none; font-weight: 650; font-size: var(--fs-small); letter-spacing: 0.02em; font-variant-numeric: tabular-nums;
+  color: var(--accent-text); background: var(--accent-soft); padding: 0.05rem 0.45rem; border-radius: 6px; white-space: nowrap;
+}
+a.jira-key:hover { text-decoration: none; background: color-mix(in srgb, var(--accent) 22%, var(--panel)); }
 .item-sub { font-size: var(--fs-small); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 a.item-sub:hover { color: var(--accent-text); }
 .empty-row { color: var(--faint); font-style: italic; padding: 0.3rem 0.55rem; font-size: var(--fs-body); }
 .add-item { margin-left: 0.1rem; font-size: var(--fs-body); }
+/* Add and group buttons ("+ Add …", "+ tag", "+ New group", Rename, Delete)
+   stay out of the way until the area they belong to is hovered. An area
+   (.reveal-scope: a panel, a link, the tag row, the sidebar) reveals only its
+   own buttons, not those of nested areas. */
+.reveal-action { opacity: 0; transition: opacity 0.2s; }
+.reveal-scope:hover > .reveal-action,
+.reveal-scope:hover > :not(.reveal-scope) > .reveal-action,
+.reveal-scope:hover > :not(.reveal-scope) > :not(.reveal-scope) > .reveal-action,
+.reveal-action:focus-visible { opacity: 1; }
+@media (hover: none) { .reveal-action { opacity: 1; } }
 
 .avatar {
   flex: none; width: 2rem; height: 2rem; border-radius: 999px; display: grid; place-items: center;
@@ -439,7 +458,9 @@ a.item-sub:hover { color: var(--accent-text); }
 }
 .field.static .static-value { font-size: var(--fs-body); font-weight: normal; color: var(--text); padding: 0.45rem 0.1rem; }
 .add-todo { font-size: var(--fs-body); padding: 0.15rem 0.4rem; margin-left: -0.4rem; }
-.links .item:not(:hover):not(:focus-within) .add-todo { opacity: 0.55; }
+.project-todos .todo-list { margin-top: 0; }
+.project-todos .add-todo { margin-left: -0.3rem; }
+.project-todos .empty-row { margin: 0; }
 
 .field { display: flex; flex-direction: column; gap: 0.2rem; font-size: var(--fs-label); font-weight: 600; color: var(--muted); min-width: 0; }
 .field > span { padding-left: 0.1rem; }

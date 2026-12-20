@@ -16,6 +16,9 @@
 //! todo attributes in the parentheses, lines nested below a todo, and lines
 //! that cannot be attributed to a link are kept verbatim.
 
+use crate::markdown::{bullet, dedent, indent_of, push_indented};
+use crate::todos::{Todo, parse_todo, todo_markdown};
+
 /// Kinds in display and file order; unknown kinds sort after these.
 pub const KIND_ORDER: &[&str] = &["wiki", "jira", "slack", "other"];
 
@@ -32,111 +35,11 @@ pub struct Link {
     pub extra: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Todo {
-    pub text: String,
-    pub done: bool,
-    /// `YYYY-MM-DD` (or empty) for all dates.
-    pub created: String,
-    pub due: String,
-    /// Written as `done: <date>`.
-    pub completed: String,
-    /// Unknown `key: value` attributes from the parentheses.
-    pub extra: Vec<(String, String)>,
-    /// Lines nested below the todo (relative to the todo's text indent).
-    pub notes: Vec<String>,
-}
-
 pub fn kind_rank(kind: &str) -> usize {
     KIND_ORDER
         .iter()
         .position(|k| *k == kind)
         .unwrap_or(KIND_ORDER.len())
-}
-
-/// Splits a Markdown body into the text outside the `## Links` section and the
-/// lines of that section (without its heading). Text after the section is
-/// appended to the text before it.
-pub fn split_section(body: &str) -> (String, Option<Vec<String>>) {
-    let lines: Vec<&str> = body.lines().collect();
-    let mut fence = false;
-    let mut start = None;
-    let mut end = lines.len();
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            fence = !fence;
-            continue;
-        }
-        if fence {
-            continue;
-        }
-        match start {
-            None if is_links_heading(line) => start = Some(i),
-            Some(_) if heading_level(line).is_some_and(|l| l <= 2) => {
-                end = i;
-                break;
-            }
-            _ => {}
-        }
-    }
-    let Some(start) = start else {
-        return (body.to_string(), None);
-    };
-    let before = lines[..start].join("\n");
-    let after = lines[end..].join("\n");
-    let text = match (before.trim().is_empty(), after.trim().is_empty()) {
-        (_, true) => before.trim_end().to_string(),
-        (true, false) => after.trim().to_string(),
-        (false, false) => format!("{}\n\n{}", before.trim_end(), after.trim()),
-    };
-    let section = lines[start + 1..end]
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    (text, Some(section))
-}
-
-fn heading_level(line: &str) -> Option<usize> {
-    let level = line.chars().take_while(|c| *c == '#').count();
-    let rest = &line[level..];
-    ((1..=6).contains(&level) && (rest.is_empty() || rest.starts_with([' ', '\t'])))
-        .then_some(level)
-}
-
-fn is_links_heading(line: &str) -> bool {
-    heading_level(line) == Some(2) && line[2..].trim().eq_ignore_ascii_case("links")
-}
-
-/// Leading indentation in columns (a tab counts as 4).
-fn indent_of(line: &str) -> usize {
-    line.chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .map(|c| if c == '\t' { 4 } else { 1 })
-        .sum()
-}
-
-/// Removes up to `n` columns of indentation.
-fn dedent(line: &str, n: usize) -> String {
-    let mut col = 0;
-    let mut idx = 0;
-    for (i, c) in line.char_indices() {
-        if col >= n || !(c == ' ' || c == '\t') {
-            idx = i;
-            break;
-        }
-        col += if c == '\t' { 4 } else { 1 };
-        idx = i + c.len_utf8();
-    }
-    line[idx..].to_string()
-}
-
-fn bullet(content: &str) -> Option<&str> {
-    content
-        .strip_prefix("- ")
-        .or_else(|| content.strip_prefix("* "))
-        .or_else(|| content.strip_prefix("+ "))
-        .or((content == "-").then_some(""))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -299,57 +202,6 @@ fn escape(s: &str) -> String {
         .replace(']', "\\]")
 }
 
-/// Parses `[ ] text (created: …, due: …)`; a missing checkbox means open.
-fn parse_todo(item: &str) -> Todo {
-    let item = item.trim();
-    let (done, rest) = if let Some(rest) = item.strip_prefix("[ ]") {
-        (false, rest)
-    } else if let Some(rest) = item
-        .strip_prefix("[x]")
-        .or_else(|| item.strip_prefix("[X]"))
-    {
-        (true, rest)
-    } else {
-        (false, item)
-    };
-    let rest = rest.trim();
-    let mut todo = Todo {
-        done,
-        text: rest.to_string(),
-        ..Default::default()
-    };
-    if let Some(inner) = rest.strip_suffix(')')
-        && let Some(open) = inner.rfind('(')
-        && let Some(attrs) = parse_attrs(&inner[open + 1..])
-    {
-        todo.text = inner[..open].trim_end().to_string();
-        for (key, value) in attrs {
-            match key.as_str() {
-                "created" => todo.created = value,
-                "due" => todo.due = value,
-                "done" | "completed" => todo.completed = value,
-                _ => todo.extra.push((key, value)),
-            }
-        }
-    }
-    todo
-}
-
-/// Parses `key: value, key: value`; `None` if any part is not of that form.
-fn parse_attrs(s: &str) -> Option<Vec<(String, String)>> {
-    s.split(',')
-        .map(|part| {
-            let (key, value) = part.split_once(':')?;
-            let key = key.trim().to_ascii_lowercase();
-            let valid = !key.is_empty()
-                && key
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-            valid.then(|| (key, value.trim().to_string()))
-        })
-        .collect()
-}
-
 /// Renders the section including its heading. Empty if there is nothing to write.
 pub fn render_section(links: &[Link], notes: &[String]) -> String {
     if links.is_empty() && notes.iter().all(|n| n.trim().is_empty()) {
@@ -393,14 +245,6 @@ pub fn render_section(links: &[Link], notes: &[String]) -> String {
     out
 }
 
-fn push_indented(out: &mut String, indent: &str, line: &str) {
-    if !line.trim().is_empty() {
-        out.push_str(indent);
-        out.push_str(line);
-    }
-    out.push('\n');
-}
-
 fn link_markdown(title: &str, url: &str) -> String {
     let url = if url.contains([' ', '(', ')', '<', '>']) {
         format!("<{url}>")
@@ -418,29 +262,10 @@ fn link_markdown(title: &str, url: &str) -> String {
     }
 }
 
-fn todo_markdown(todo: &Todo) -> String {
-    let mut attrs: Vec<String> = Vec::new();
-    for (key, value) in [
-        ("created", &todo.created),
-        ("due", &todo.due),
-        ("done", &todo.completed),
-    ] {
-        if !value.is_empty() {
-            attrs.push(format!("{key}: {value}"));
-        }
-    }
-    attrs.extend(todo.extra.iter().map(|(k, v)| format!("{k}: {v}")));
-    let check = if todo.done { "[x]" } else { "[ ]" };
-    if attrs.is_empty() {
-        format!("{check} {}", todo.text)
-    } else {
-        format!("{check} {} ({})", todo.text, attrs.join(", "))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markdown::split_section;
 
     const SECTION: &str = "## Links
 
@@ -468,7 +293,7 @@ A loose paragraph.
 ";
 
     fn parse(text: &str) -> (String, Vec<Link>, Vec<String>) {
-        let (rest, section) = split_section(text);
+        let (rest, section) = split_section(text, "Links");
         let (links, notes) = parse_section(&section.unwrap());
         (rest, links, notes)
     }
@@ -520,10 +345,10 @@ A loose paragraph.
 
     #[test]
     fn no_section_and_fences() {
-        let (rest, section) = split_section("Text\n```\n## Links\n```\n");
+        let (rest, section) = split_section("Text\n```\n## Links\n```\n", "Links");
         assert!(section.is_none());
         assert_eq!(rest, "Text\n```\n## Links\n```\n");
-        let (rest, section) = split_section("## links\n- <https://a.example>\n### Sub\n");
+        let (rest, section) = split_section("## links\n- <https://a.example>\n### Sub\n", "Links");
         assert_eq!(rest, "");
         assert_eq!(section.unwrap().len(), 2);
     }

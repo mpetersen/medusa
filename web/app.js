@@ -55,6 +55,26 @@ const LINK_KINDS = ["wiki", "jira", "slack", "other"];
 const LINK_KIND_LABELS = { wiki: "Wiki", jira: "JIRA", slack: "Slack", other: "Other" };
 const KIND_ICONS = { wiki: "📄", jira: "🎫", slack: "💬", other: "🔗" };
 
+/**
+ * The JIRA issue key in a URL, e.g. `AUTH-123` from `…/browse/AUTH-123` or
+ * `…?selectedIssue=AUTH-123`; "" if there is none.
+ */
+function jiraKey(url) {
+  let text = url;
+  try {
+    text = decodeURIComponent(url);
+  } catch {}
+  const m =
+    text.match(/(?:\/browse\/|\/issues\/|[?&](?:selectedIssue|issueKey)=)([A-Za-z][A-Za-z0-9_]*-\d+)/) ||
+    text.match(/\b([A-Z][A-Z0-9_]+-\d+)\b/);
+  return m ? m[1].toUpperCase() : "";
+}
+
+/** A short label for a link: its title, else the JIRA key, else the host. */
+function linkLabel(l) {
+  return l.title || (l.kind === "jira" && jiraKey(l.url)) || hostOf(l.url);
+}
+
 function externalLink(url, text, cls) {
   if (!isSafeUrl(url)) return h("span", {}, text);
   return h("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: cls }, text);
@@ -188,7 +208,8 @@ const sortTodos = (todos) =>
     .sort((a, b) => (a[0].created || "9999").localeCompare(b[0].created || "9999") || a[1] - b[1])
     .map(([t]) => t);
 
-const openTodoCount = (p) => p.links.reduce((n, l) => n + (l.todos || []).filter((t) => !t.done).length, 0);
+const openTodoCount = (p) =>
+  [p.todos || [], ...p.links.map((l) => l.todos || [])].reduce((n, todos) => n + todos.filter((t) => !t.done).length, 0);
 
 function formatDate(iso) {
   const [y, m, d] = iso.split("-").map(Number);
@@ -425,24 +446,12 @@ async function viewProjects() {
       renderList();
     },
   });
-  const statusSelect = h(
-    "select",
-    {
-      onchange: (e) => {
-        f.status = e.target.value;
-        renderList();
-      },
-    },
-    h("option", { value: "" }, "Any status"),
-    state.status.statuses.map((s) => h("option", { value: s, selected: f.status === s }, statusLabel(s))),
-  );
-
   function renderSidebar() {
     const count = (g) => active.filter((p) => !g || p.group === g || p.group.startsWith(g + "/")).length;
     sidebar.replaceChildren(
       h(
         "div",
-        { class: "panel sidebar-panel" },
+        { class: "panel sidebar-panel reveal-scope" },
         h("h3", {}, "Groups"),
         h(
           "ul",
@@ -456,14 +465,23 @@ async function viewProjects() {
         h(
           "div",
           { class: "group-actions" },
-          h("button", { class: "link-button", type: "button", onclick: newGroup }, "+ New group"),
+          h("button", { class: "link-button reveal-action", type: "button", onclick: newGroup }, "+ New group"),
           f.group
-            ? h("button", { class: "link-button", type: "button", title: `Rename ${f.group}`, onclick: () => renameGroup(f.group) }, "Rename")
+            ? h("button", { class: "link-button reveal-action", type: "button", title: `Rename ${f.group}`, onclick: () => renameGroup(f.group) }, "Rename")
             : null,
           // Only empty groups can be deleted (the server also refuses folders with other files).
           f.group && !count(f.group)
-            ? h("button", { class: "link-button danger", type: "button", title: `Delete ${f.group}`, onclick: () => deleteGroup(f.group) }, "Delete")
+            ? h("button", { class: "link-button danger reveal-action", type: "button", title: `Delete ${f.group}`, onclick: () => deleteGroup(f.group) }, "Delete")
             : null,
+        ),
+        h("h3", {}, "Status"),
+        h(
+          "ul",
+          { class: "groups statuses" },
+          h("li", {}, statusButton("", "Any status", active.length)),
+          state.status.statuses.map((st) =>
+            h("li", {}, statusButton(st, statusLabel(st), active.filter((p) => p.status === st).length)),
+          ),
         ),
         // replaceChildren (unlike h) would render null as the text "null".
         ...(tagCounts.size
@@ -503,6 +521,23 @@ async function viewProjects() {
         },
       },
       h("span", { class: "group-name" }, label),
+      h("span", { class: "count" }, n),
+    );
+  }
+
+  function statusButton(st, label, n) {
+    return h(
+      "button",
+      {
+        type: "button",
+        class: `group ${f.status === st ? "selected" : ""}`,
+        onclick: () => {
+          f.status = st;
+          renderSidebar();
+          renderList();
+        },
+      },
+      h("span", { class: "group-name" }, st ? h("span", { class: `status-dot status-${st}`, "aria-hidden": "true" }) : null, label),
       h("span", { class: "count" }, n),
     );
   }
@@ -548,7 +583,7 @@ async function viewProjects() {
 
   renderSidebar();
   renderList();
-  content.append(issuesNotice(scan) || "", h("div", { class: "filters" }, searchBox, statusSelect), list);
+  content.append(issuesNotice(scan) || "", h("div", { class: "filters" }, searchBox), list);
   setView("projects", h("div", { class: "layout" }, sidebar, content));
   searchBox.focus();
 }
@@ -592,7 +627,11 @@ function projectCard(p, onTag, { showGroup = false } = {}) {
             "span",
             { class: "card-links" },
             todos ? h("span", { class: "todo-count", title: `${todos} open todo${todos === 1 ? "" : "s"}` }, `☐ ${todos}`) : null,
-            p.links.slice(0, 5).map((l) => externalLink(l.url, KIND_ICONS[l.kind] || "🔗", "icon-link")),
+            p.links.slice(0, 5).map((l) => {
+              const a = externalLink(l.url, KIND_ICONS[l.kind] || "🔗", "icon-link");
+              a.title = l.kind === "jira" && jiraKey(l.url) ? [jiraKey(l.url), l.title].filter(Boolean).join(" · ") : linkLabel(l);
+              return a;
+            }),
             p.people.length ? h("span", { class: "people-count", title: p.people.map((x) => x.name || x.email).join(", ") }, `👤 ${p.people.length}`) : null,
           ),
         )
@@ -701,6 +740,7 @@ async function viewProject(id) {
       status: p.status,
       tags: p.tags,
       description: p.description,
+      todos: p.todos.map(({ text, done, due, created, completed }) => ({ text, done, due, created, completed })),
       links: p.links.map(({ title, url, kind, description, todos }) => ({
         title,
         url,
@@ -938,7 +978,7 @@ async function viewProject(id) {
     const box = h("div", { class: "tag-editor" }, chips);
     if (readOnly) return box;
 
-    const addButton = h("button", { type: "button", class: "tag add", onclick: () => startAdding() }, "+ tag");
+    const addButton = h("button", { type: "button", class: "tag add reveal-action", onclick: () => startAdding() }, "+ tag");
     box.append(addButton);
 
     function startAdding() {
@@ -1026,7 +1066,7 @@ async function viewProject(id) {
       let current = item;
       const li = editable(
         "li",
-        "item",
+        "item reveal-scope",
         () =>
           current
             ? [
@@ -1127,7 +1167,7 @@ async function viewProject(id) {
           "button",
           {
             type: "button",
-            class: "link-button add-item",
+            class: "link-button add-item reveal-action",
             onclick: () => {
               const li = row(null);
               ul.append(li);
@@ -1141,6 +1181,17 @@ async function viewProject(id) {
   }
 
   const field = (label, el) => h("label", { class: "field" }, h("span", {}, label), el);
+
+  /** Title line of a link; JIRA links lead with their issue key. */
+  function linkTitleRow(l) {
+    const key = l.kind === "jira" ? jiraKey(l.url) : "";
+    return h(
+      "span",
+      { class: "item-title-row" },
+      key ? externalLink(l.url, key, "jira-key") : null,
+      l.title || !key ? externalLink(l.url, l.title || hostOf(l.url), "item-title") : null,
+    );
+  }
 
   function linksField() {
     return editableList({
@@ -1156,7 +1207,7 @@ async function viewProject(id) {
         h(
           "span",
           { class: "item-main" },
-          externalLink(l.url, l.title || hostOf(l.url), "item-title"),
+          linkTitleRow(l),
           h("span", { class: "item-sub" }, hostOf(l.url)),
           l.description ? h("div", { class: "link-description" }, renderMarkdown(l.description)) : null,
         ),
@@ -1196,16 +1247,17 @@ async function viewProject(id) {
   /**
    * The todos of a link, ordered by creation date. Each todo is shown as a
    * row (checkbox, text, dates); clicking the row turns it into a small form.
-   * Mutates `link.todos` (the link object is the one stored in `p.links`) and saves.
+   * `owner.todos` is read and replaced (a link object from `p.links`, or an
+   * accessor for the project's own todos); every change saves.
    */
-  function todoList(link) {
+  function todoList(owner) {
     const wrap = h("div", { class: "todos" });
     // Todos handle their own clicks; they must not open the link's form.
     wrap.addEventListener("click", (e) => e.stopPropagation());
     let editing = null; // a todo, "new", or null
 
     const change = (todos) => {
-      link.todos = sortTodos(todos);
+      owner.todos = sortTodos(todos);
       save();
     };
 
@@ -1252,11 +1304,11 @@ async function viewProject(id) {
           commit: () => {
             const v = text.value.replace(/\s+/g, " ").trim();
             if (!t) {
-              if (v) change([...link.todos, { text: v, done: false, due: due.value, created, completed: "" }]);
+              if (v) change([...owner.todos, { text: v, done: false, due: due.value, created, completed: "" }]);
             } else if (!v) {
-              change(link.todos.filter((x) => x !== t));
+              change(owner.todos.filter((x) => x !== t));
             } else if (v !== t.text || due.value !== t.due) {
-              change(link.todos.map((x) => (x === t ? { ...x, text: v, due: due.value } : x)));
+              change(owner.todos.map((x) => (x === t ? { ...x, text: v, due: due.value } : x)));
             }
             close();
           },
@@ -1292,7 +1344,7 @@ async function viewProject(id) {
           "aria-label": t.done ? "Mark as open" : "Mark as done",
           onchange: (e) => {
             const done = e.target.checked;
-            change(link.todos.map((x) => (x === t ? { ...x, done, completed: done ? todayIso() : "" } : x)));
+            change(owner.todos.map((x) => (x === t ? { ...x, done, completed: done ? todayIso() : "" } : x)));
             render();
           },
         }),
@@ -1324,7 +1376,7 @@ async function viewProject(id) {
                 title: "Remove todo",
                 "aria-label": "Remove todo",
                 onclick: () => {
-                  change(link.todos.filter((x) => x !== t));
+                  change(owner.todos.filter((x) => x !== t));
                   render();
                 },
               },
@@ -1335,17 +1387,33 @@ async function viewProject(id) {
     }
 
     function render() {
-      const items = sortTodos(link.todos).map(row);
+      const items = sortTodos(owner.todos).map(row);
       if (editing === "new") items.push(editor(null));
       const nodes = items.length ? [h("ul", { class: "todo-list" }, items)] : [];
       if (!readOnly && editing !== "new") {
-        nodes.push(h("button", { type: "button", class: "link-button add-todo", onclick: () => startEditing("new") }, "+ todo"));
+        nodes.push(h("button", { type: "button", class: "link-button add-todo reveal-action", onclick: () => startEditing("new") }, "+ Add todo"));
       }
       wrap.replaceChildren(...nodes);
     }
 
     render();
     return wrap;
+  }
+
+  /** The project's own todos (the `## Todos` section). */
+  function projectTodosField() {
+    const owner = {
+      get todos() {
+        return p.todos;
+      },
+      set todos(v) {
+        p.todos = v;
+      },
+    };
+    const list = todoList(owner);
+    list.classList.add("project-todos");
+    if (!p.todos.length) list.prepend(h("p", { class: "empty-row" }, "No todos yet."));
+    return list;
   }
 
   function peopleField() {
@@ -1440,7 +1508,7 @@ async function viewProject(id) {
     );
   }
 
-  const panel = (title, ...body) => h("section", { class: "panel" }, h("h2", { class: "panel-title" }, title), ...body);
+  const panel = (title, ...body) => h("section", { class: "panel reveal-scope" }, h("h2", { class: "panel-title" }, title), ...body);
 
   function render() {
     const root = st.root;
@@ -1463,7 +1531,7 @@ async function viewProject(id) {
           titleField(),
           h(
             "div",
-            { class: "header-row" },
+            { class: "header-row reveal-scope" },
             statusField(),
             p.archived ? h("span", { class: "badge archived" }, "archived") : null,
             tagsField(),
@@ -1480,7 +1548,13 @@ async function viewProject(id) {
         h(
           "div",
           { class: "project-grid" },
-          h("div", { class: "column" }, panel("Description", descriptionField()), panel("Links", ...linksField())),
+          h(
+            "div",
+            { class: "column" },
+            panel("Description", descriptionField()),
+            panel("Todos", projectTodosField()),
+            panel("Links", ...linksField()),
+          ),
           h("div", { class: "column" }, panel("Dates", ...datesField()), panel("People", ...peopleField())),
         ),
         h("p", { class: "muted path" }, `${root}/${p.id}/project.md`),

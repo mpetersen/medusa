@@ -11,12 +11,13 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::links::{Link, Todo, kind_rank};
+use crate::links::{Link, kind_rank};
 use crate::paths::write_atomic;
 use crate::project::{
     FrontMatter, PROJECT_FILE, Person, ProjectDate, ProjectDoc, STATUSES, detect_link_kind,
     is_valid_date, normalize_tags,
 };
+use crate::todos::Todo;
 
 const MAX_DEPTH: usize = 32;
 
@@ -53,6 +54,8 @@ pub struct Project {
     pub status: String,
     pub tags: Vec<String>,
     pub people: Vec<PersonDto>,
+    /// The project's own todos (the `## Todos` section).
+    pub todos: Vec<TodoDto>,
     pub links: Vec<LinkDto>,
     pub dates: Vec<DateDto>,
     pub description: String,
@@ -115,6 +118,8 @@ pub struct ProjectInput {
     pub status: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub todos: Vec<TodoDto>,
     #[serde(default)]
     pub people: Vec<PersonDto>,
     #[serde(default)]
@@ -303,19 +308,10 @@ impl Store {
                     title: l.title,
                     url: l.url,
                     description: l.description,
-                    todos: l
-                        .todos
-                        .into_iter()
-                        .map(|t| TodoDto {
-                            text: t.text,
-                            done: t.done,
-                            due: t.due,
-                            created: t.created,
-                            completed: t.completed,
-                        })
-                        .collect(),
+                    todos: l.todos.into_iter().map(todo_dto).collect(),
                 })
                 .collect(),
+            todos: doc.todos.into_iter().map(todo_dto).collect(),
             dates: front
                 .dates
                 .into_iter()
@@ -568,34 +564,9 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
             k => k.into(),
         };
         link.description = link.description.trim().replace("\r\n", "\n");
-        link.todos.retain(|t| !t.text.trim().is_empty());
-        for todo in &mut link.todos {
-            todo.text = todo.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            todo.due = todo.due.trim().into();
-            todo.created = todo.created.trim().into();
-            todo.completed = todo.completed.trim().into();
-            if todo.created.is_empty() {
-                todo.created = today();
-            }
-            if !todo.done {
-                todo.completed.clear();
-            } else if todo.completed.is_empty() {
-                todo.completed = today();
-            }
-            for (what, date) in [
-                ("due", &todo.due),
-                ("created", &todo.created),
-                ("completed", &todo.completed),
-            ] {
-                if !date.is_empty() && !is_valid_date(date) {
-                    return Err(invalid(format!(
-                        "todo {:?} needs a valid {what} date (YYYY-MM-DD)",
-                        todo.text
-                    )));
-                }
-            }
-        }
+        clean_todos(&mut link.todos)?;
     }
+    clean_todos(&mut input.todos)?;
     input
         .dates
         .retain(|d| !d.label.trim().is_empty() || !d.date.trim().is_empty());
@@ -614,11 +585,8 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
     }
     // Chronological, so the file reads like a timeline (stable for equal dates).
     input.dates.sort_by(|a, b| a.date.cmp(&b.date));
-    // Links grouped by kind, todos in the order they were created (both stable).
+    // Links grouped by kind (stable).
     input.links.sort_by_key(|l| kind_rank(&l.kind));
-    for link in &mut input.links {
-        link.todos.sort_by(|a, b| a.created.cmp(&b.created));
-    }
     input.description = input.description.trim().replace("\r\n", "\n");
     Ok(input)
 }
@@ -652,6 +620,7 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
             }
         })
         .collect();
+    doc.todos = merge_todos(&input.todos, &doc.todos);
     doc.links = input
         .links
         .iter()
@@ -662,22 +631,10 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
                 url: l.url.clone(),
                 kind: l.kind.clone(),
                 description: l.description.clone(),
-                todos: l
-                    .todos
-                    .iter()
-                    .map(|t| {
-                        let previous = old_link.and_then(|o| matching_todo(&o.todos, &l.todos, t));
-                        Todo {
-                            text: t.text.clone(),
-                            done: t.done,
-                            due: t.due.clone(),
-                            created: t.created.clone(),
-                            completed: t.completed.clone(),
-                            extra: previous.map(|o| o.extra.clone()).unwrap_or_default(),
-                            notes: previous.map(|o| o.notes.clone()).unwrap_or_default(),
-                        }
-                    })
-                    .collect(),
+                todos: merge_todos(
+                    &l.todos,
+                    old_link.map(|o| o.todos.as_slice()).unwrap_or(&[]),
+                ),
                 extra: old_link.map(|o| o.extra.clone()).unwrap_or_default(),
             }
         })
@@ -731,6 +688,69 @@ fn is_empty_tree(dir: &Path) -> Result<bool> {
         Ok(true)
     }
     walk(dir, 0)
+}
+
+/// Normalizes todos from the UI: drops empty ones, fills in the created and
+/// completed dates, validates dates, and orders them by creation date (stable).
+fn clean_todos(todos: &mut Vec<TodoDto>) -> Result<()> {
+    todos.retain(|t| !t.text.trim().is_empty());
+    for todo in todos.iter_mut() {
+        todo.text = todo.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        todo.due = todo.due.trim().into();
+        todo.created = todo.created.trim().into();
+        todo.completed = todo.completed.trim().into();
+        if todo.created.is_empty() {
+            todo.created = today();
+        }
+        if !todo.done {
+            todo.completed.clear();
+        } else if todo.completed.is_empty() {
+            todo.completed = today();
+        }
+        for (what, date) in [
+            ("due", &todo.due),
+            ("created", &todo.created),
+            ("completed", &todo.completed),
+        ] {
+            if !date.is_empty() && !is_valid_date(date) {
+                return Err(invalid(format!(
+                    "todo {:?} needs a valid {what} date (YYYY-MM-DD)",
+                    todo.text
+                )));
+            }
+        }
+    }
+    todos.sort_by(|a, b| a.created.cmp(&b.created));
+    Ok(())
+}
+
+fn todo_dto(t: Todo) -> TodoDto {
+    TodoDto {
+        text: t.text,
+        done: t.done,
+        due: t.due,
+        created: t.created,
+        completed: t.completed,
+    }
+}
+
+/// Builds stored todos from UI todos, keeping unknown attributes and notes of
+/// the todos they came from.
+fn merge_todos(new: &[TodoDto], old: &[Todo]) -> Vec<Todo> {
+    new.iter()
+        .map(|t| {
+            let previous = matching_todo(old, new, t);
+            Todo {
+                text: t.text.clone(),
+                done: t.done,
+                due: t.due.clone(),
+                created: t.created.clone(),
+                completed: t.completed.clone(),
+                extra: previous.map(|o| o.extra.clone()).unwrap_or_default(),
+                notes: previous.map(|o| o.notes.clone()).unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 /// The stored todo an edited todo came from, to keep its unknown attributes
@@ -1190,6 +1210,66 @@ mod tests {
             ..Default::default()
         }];
         assert!(s.create(bad).is_err());
+    }
+
+    #[test]
+    fn project_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let todo = |text: &str, created: &str| TodoDto {
+            text: text.into(),
+            created: created.into(),
+            ..Default::default()
+        };
+        let mut new = input("X", "");
+        new.description = "About X".into();
+        new.links = vec![LinkDto {
+            url: "https://wiki.acme.com/x".into(),
+            ..Default::default()
+        }];
+        new.todos = vec![
+            todo("later", "2026-12-21"),
+            todo(" ", ""),
+            TodoDto {
+                due: "2027-01-08".into(),
+                ..todo("earlier", "2026-12-01")
+            },
+        ];
+        let p = s.create(new).unwrap();
+        let texts: Vec<_> = p.todos.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, vec!["earlier", "later"]);
+        assert_eq!(p.description, "About X");
+        let file = dir.path().join("X/project.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.ends_with(
+                "About X\n\n## Todos\n\n- [ ] earlier (created: 2026-12-01, due: 2027-01-08)\n- [ ] later (created: 2026-12-21)\n\n## Links\n\n- <https://wiki.acme.com/x>\n  - kind: wiki\n"
+            ),
+            "{text}"
+        );
+
+        // Notes below a todo survive edits made in the UI.
+        std::fs::write(
+            &file,
+            text.replace(
+                "(created: 2026-12-21)\n",
+                "(created: 2026-12-21)\n  A note\n",
+            ),
+        )
+        .unwrap();
+        let mut upd = input("X", "");
+        upd.description = p.description.clone();
+        upd.links = p.links.clone();
+        upd.todos = p.todos.clone();
+        upd.todos[1].done = true;
+        let p = s.update("X", upd).unwrap();
+        assert!(p.todos[1].done && is_valid_date(&p.todos[1].completed));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("- [x] later (created: 2026-12-21, done: "),
+            "{text}"
+        );
+        assert!(text.contains(")\n  A note\n"), "{text}");
     }
 
     #[test]

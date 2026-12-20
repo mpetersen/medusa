@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_norway::Value;
 
-use crate::links::{self, Link, Todo};
+use crate::links::{self, Link};
+use crate::markdown::split_section;
+use crate::todos::{self, Todo};
 
 pub const PROJECT_FILE: &str = "project.md";
 
@@ -271,8 +273,12 @@ pub fn detect_link_kind(url: &str) -> &'static str {
 pub struct ProjectDoc {
     pub front: FrontMatter,
     /// Markdown body without the leading `# Title` heading and without the
-    /// `## Links` section.
+    /// `## Todos` and `## Links` sections.
     pub description: String,
+    /// The `## Todos` section (the project's own todos).
+    pub todos: Vec<Todo>,
+    /// Lines of the todos section that do not belong to a todo (kept).
+    pub todo_notes: Vec<String>,
     /// The `## Links` section.
     pub links: Vec<Link>,
     /// Lines of the links section that do not belong to a link (kept).
@@ -301,9 +307,13 @@ impl ProjectDoc {
                 body = body[first.len()..].trim_start_matches(['\n', '\r']);
             }
         }
-        let (description, section) = links::split_section(body);
+        let (rest, section) = split_section(body, "Links");
         let (mut links, link_notes) = section
             .map(|lines| links::parse_section(&lines))
+            .unwrap_or_default();
+        let (description, section) = split_section(&rest, "Todos");
+        let (todos, todo_notes) = section
+            .map(|lines| todos::parse_section(&lines))
             .unwrap_or_default();
         for legacy in std::mem::take(&mut front.links) {
             if !links.iter().any(|l| l.url == legacy.url) {
@@ -313,6 +323,8 @@ impl ProjectDoc {
         Ok(Self {
             front,
             description: description.trim().to_string(),
+            todos,
+            todo_notes,
             links,
             link_notes,
         })
@@ -328,10 +340,14 @@ impl ProjectDoc {
             out.push_str(description);
             out.push('\n');
         }
-        let section = links::render_section(&self.links, &self.link_notes);
-        if !section.is_empty() {
-            out.push('\n');
-            out.push_str(&section);
+        for section in [
+            todos::render_section(&self.todos, &self.todo_notes),
+            links::render_section(&self.links, &self.link_notes),
+        ] {
+            if !section.is_empty() {
+                out.push('\n');
+                out.push_str(&section);
+            }
         }
         Ok(out)
     }
