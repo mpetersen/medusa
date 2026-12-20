@@ -463,46 +463,61 @@ not in the projects folder.
 
 ### Slack
 
-Set up in **Settings → Slack** with a user token (see below), stored in
-`~/.medusa/secrets/slack_token` or read from an environment variable.
-**Test connection** shows who the token belongs to and which scopes are
-missing.
+Set up in **Settings → Slack**: add a **user token** (`xoxp-…`) **per
+workspace**. A token belongs to exactly one workspace (a token of an
+Enterprise Grid organization covers the organization's workspaces). Adding a
+token tests it; the list shows which workspace each token belongs to and
+which scopes are missing. Tokens are stored in `~/.medusa/secrets/slack_tokens`;
+alternatively, name environment variables (comma-separated) to read them
+from. For each link, the token of the link's workspace is used (by host, or
+by team id in `app.slack.com` links); if none matches (e.g. Enterprise Grid
+links on other hosts), the other tokens are tried. If no token can read a
+link, the error names the link's workspace and the ones that are set up.
 
-For Slack thread links (`https://acme.slack.com/archives/C…/p…`, also links to
-a reply with `?thread_ts=…`, and `app.slack.com/client/…/thread/…`):
+Supported links:
 
-- An empty title becomes `#channel: start of the first message`, an empty
-  author the person who started the thread (saved in `project.md`, never
-  overwriting your values).
-- Shown at the link: channel, number of replies, time of the last message.
+- conversations: channels, private channels, DMs and group DMs
+  (`https://acme.slack.com/archives/C…`, `G…`, `D…`,
+  `https://app.slack.com/client/T…/C…`),
+- messages and threads (`…/archives/C…/p…`, a reply with `?thread_ts=…`,
+  `app.slack.com/client/…/thread/…`).
+
+For these links:
+
+- An empty title is filled in: `#channel`, `DM: Jane Doe, Bob Builder`, or for
+  threads `#channel: start of the first message`. Empty authors: the members
+  of a DM, the person who started a thread, or the channel's creator. Values
+  you entered are never overwritten.
+- Shown at the link: the kind of conversation, replies (threads), and the
+  time of the last message. Every Slack link has a **↻** button.
 - **Monitoring** (checkbox in the link form, stored as `- monitor: true`; on
-  by default for new Slack links): monitored threads are checked every
-  polling interval (default 4 hours, configurable) and with the link's **↻**
-  button. Messages that **@-mention you** or that **you react to** with one of
-  the configured reactions (default 👀 `eyes`) become **todos of the link**:
-  `Author: message [↗](link to the message)`, with the thread's first
-  message as a note below it (in the file). On the first check, existing
-  mentions and reactions in the thread become todos as well.
+  by default for new Slack links): monitored links are checked every polling
+  interval (default 4 hours) and with **↻**. Messages that **@-mention you**
+  or that **you react to** with one of the configured reactions (default 👀
+  `eyes`) become **todos of the link**: `Author: message [↗](link to the
+  message)`, with the first message of the thread as a note (in the file).
+  Threads: all messages are checked. Conversations: new messages since the
+  last check, including replies in threads with new activity; the first
+  check looks back 7 days.
 - Each such todo carries the message id (`slack: 1700000123.000200`). A
-  message becomes a todo only once, even if you delete the todo; the handled
+  message becomes a todo only once, even if you delete the todo; handled
   messages are remembered in `~/.medusa/slack.json`.
-- Thread authors, posters, and mentioned people are added to the people
-  directory (with email if the token has `users:read.email`).
-- Only links of the token's workspace are fetched.
+- Posters, thread starters, and DM members are added to the people directory
+  (with email if the token has `users:read.email`).
 
 Planned: summaries and quick links with AI (see [AI Agents](#ai-agents)).
 
-**Authentication:** a Slack **user token** (`xoxp-…`) with read-only scopes:
+**Authentication:** Slack **user tokens** (`xoxp-…`) with read-only scopes:
 `channels:history`, `groups:history`, `im:history`, `mpim:history`,
 `users:read`; optionally `users:read.email` (emails for people autocomplete)
-and `channels:read`, `groups:read` (channel names in titles).
+and `channels:read`, `groups:read`, `im:read`, `mpim:read` (channel names,
+DM members).
 
 You can **reuse an existing token**, e.g. one you already created for a Slack
-MCP server, as long as it is a user token with these scopes. On setup, Medusa
-calls `auth.test`, shows which scopes the token has, and lists any that are
-missing. Bot tokens (`xoxb-…`) are not sufficient: they only see channels the
-bot was added to and do not act as you. Browser session tokens (`xoxc-…`/
-`xoxd-…`) are not supported.
+MCP server, as long as it is a user token with these scopes. Bot tokens
+(`xoxb-…`) are not sufficient: they only see channels the bot was added to
+and do not act as you. Browser session tokens (`xoxc-…`/`xoxd-…`) are not
+supported.
 
 ### Calendar (Outlook)
 
@@ -678,7 +693,7 @@ refresh_interval = "1h"
 token_env = "MEDUSA_JIRA_TOKEN"   # optional; otherwise ~/.medusa/secrets/jira
 
 [slack]
-token_env = ""            # optional; otherwise ~/.medusa/secrets/slack_token
+token_env = ""            # optional, comma-separated variables; otherwise ~/.medusa/secrets/slack_tokens
 poll_minutes = 240
 todo_reactions = ["eyes"]
 

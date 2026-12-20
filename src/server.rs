@@ -136,11 +136,9 @@ pub fn router(state: Shared) -> Router {
         .route("/api/groups/delete", post(delete_group))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/wiki/test", post(test_wiki))
-        .route("/api/slack/test", post(test_slack))
-        .route(
-            "/api/secrets/slack_token",
-            axum::routing::put(put_slack_token),
-        )
+        .route("/api/slack/workspaces", get(slack_workspaces))
+        .route("/api/slack/tokens", post(add_slack_token))
+        .route("/api/slack/tokens/remove", post(remove_slack_token))
         .route("/api/links/refresh", post(refresh_link))
         .route(
             "/api/secrets/wiki_token",
@@ -276,8 +274,8 @@ struct Status {
 
 #[derive(Serialize)]
 struct SlackStatus {
-    /// A token is stored in `~/.medusa/secrets/slack_token`.
-    token_stored: bool,
+    /// Tokens stored in `~/.medusa/secrets/slack_tokens`.
+    tokens_stored: usize,
     ready: bool,
     problem: Option<String>,
 }
@@ -346,10 +344,10 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
         },
         slack: {
             let problem = slack::setup_problem(&state.home, &config.slack);
-            let untouched = config.slack.token_env.trim().is_empty()
-                && !state.home.secret_file("slack_token").is_file();
+            let stored = slack::stored_tokens(&state.home).len();
+            let untouched = config.slack.token_env.trim().is_empty() && stored == 0;
             SlackStatus {
-                token_stored: state.home.secret_file("slack_token").is_file(),
+                tokens_stored: stored,
                 ready: problem.is_none(),
                 problem: problem.filter(|_| !untouched),
             }
@@ -407,12 +405,7 @@ fn link_meta(config: &Config, caches: &Caches<'_>, url: &str, kind: &str) -> Opt
             let thread = caches.slack.threads.get(url)?;
             Some(LinkMeta {
                 title: slack::title_of(thread),
-                authors: thread
-                    .author
-                    .iter()
-                    .map(|a| a.name.clone())
-                    .filter(|n| !n.is_empty())
-                    .collect(),
+                authors: slack::authors_of(thread),
             })
         }
         "jira" if jira::is_configured_host(&config.jira, url) => {
@@ -761,12 +754,9 @@ async fn refresh_link(
                 .next();
         }
         "slack" => {
-            let client =
-                slack::Client::from_config(&state.home, &config.slack).ok_or_else(|| {
-                    let problem =
-                        slack::setup_problem(&state.home, &config.slack).unwrap_or_default();
-                    ApiError(StoreError::Conflict(format!("Slack is not set up: {problem}")).into())
-                })?;
+            if let Some(problem) = slack::setup_problem(&state.home, &config.slack) {
+                return Err(StoreError::Conflict(format!("Slack is not set up: {problem}")).into());
+            }
             let store = store(&state).await?;
             // Todos are added if the link is monitored in this project.
             let monitored: Vec<String> = match input.id.as_deref().filter(|id| !id.is_empty()) {
@@ -786,7 +776,7 @@ async fn refresh_link(
             };
             let mut targets = BTreeMap::new();
             targets.insert(input.url.clone(), monitored);
-            let (threads, added) = refresh_threads(&state, client, &store, targets).await?;
+            let (threads, added) = refresh_threads(&state, &store, targets).await?;
             result.slack = threads.into_iter().next();
             result.todos_added = added;
         }
@@ -817,19 +807,43 @@ async fn refresh_link(
 /// number of todos added.
 async fn refresh_threads(
     state: &AppState,
-    client: slack::Client,
     store: &Store,
     targets: BTreeMap<String, Vec<String>>,
 ) -> Result<(Vec<slack::Thread>, usize)> {
-    let reactions = state.config.read().await.slack.todo_reactions.clone();
-    let urls: Vec<String> = targets.keys().cloned().collect();
+    let config = state.config.read().await.slack.clone();
+    let home = state.home.clone();
+    // Monitored links are checked for todos; conversations from where the
+    // last check ended.
+    let jobs: Vec<(String, bool, String)> = {
+        let slack_state = state.slack_state.read().await;
+        targets
+            .iter()
+            .map(|(url, projects)| {
+                let checked = slack_state
+                    .threads
+                    .get(url)
+                    .map(|t| t.checked_until.clone())
+                    .unwrap_or_default();
+                (url.clone(), !projects.is_empty(), checked)
+            })
+            .collect()
+    };
     let fetched = tokio::task::spawn_blocking(move || {
-        let me = client.identity();
-        urls.into_iter()
-            .map(|url| {
-                let result = match &me {
-                    Ok(me) => slack::fetch(&client, me, &url, &reactions),
-                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+        let (workspaces, problems) = slack::connect(&home, &config);
+        let now = now_secs();
+        jobs.into_iter()
+            .map(|(url, monitor, checked)| {
+                let result = if workspaces.is_empty() && !problems.is_empty() {
+                    Err(anyhow::anyhow!("{}", problems.join("; ")))
+                } else {
+                    slack::fetch(
+                        &workspaces,
+                        &url,
+                        &config.todo_reactions,
+                        monitor,
+                        &checked,
+                        now,
+                    )
                 };
                 (url, result)
             })
@@ -862,13 +876,10 @@ async fn refresh_threads(
                             text: format!("{} [↗]({})", m.text, m.permalink),
                             created: today.clone(),
                             extra: vec![("slack".into(), m.ts.clone())],
-                            notes: if m.ts == thread.thread_ts || fetched.parent_text.is_empty() {
+                            notes: if m.context.is_empty() {
                                 Vec::new()
                             } else {
-                                vec![format!(
-                                    "> Thread: {}",
-                                    slack::shorten(&fetched.parent_text, 300)
-                                )]
+                                vec![format!("> Thread: {}", m.context)]
                             },
                             ..Default::default()
                         })
@@ -1078,48 +1089,82 @@ async fn test_wiki(
     Ok(Json(user))
 }
 
-/// Stores (or, if empty, removes) the Slack token in `~/.medusa/secrets`.
-async fn put_slack_token(
-    State(state): State<Shared>,
-    Json(input): Json<SecretInput>,
-) -> ApiResult<serde_json::Value> {
-    let _guard = state.write_lock.lock().await;
-    write_secret(&state.home.secret_file("slack_token"), input.value.trim())?;
-    Ok(Json(json!({ "ok": true })))
+/// A configured Slack token, by workspace (never the token itself).
+#[derive(Serialize)]
+struct SlackWorkspace {
+    source: slack::Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<slack::Identity>,
+    error: String,
 }
 
-/// Slack settings as currently entered in the settings form (not saved).
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct SlackTestInput {
-    token_env: String,
-    /// A token typed into the form; empty means "the configured one".
+/// The configured tokens and the workspaces they belong to (`auth.test`).
+async fn slack_workspaces(State(state): State<Shared>) -> ApiResult<Vec<SlackWorkspace>> {
+    let config = state.config.read().await.slack.clone();
+    let tokens = slack::tokens(&state.home, &config);
+    let list = tokio::task::spawn_blocking(move || {
+        tokens
+            .into_iter()
+            .map(
+                |(source, token)| match token.as_deref().and_then(slack::Client::new) {
+                    None => SlackWorkspace {
+                        source,
+                        identity: None,
+                        error: "not set".into(),
+                    },
+                    Some(client) => match client.identity() {
+                        Ok(identity) => SlackWorkspace {
+                            source,
+                            identity: Some(identity),
+                            error: String::new(),
+                        },
+                        Err(e) => SlackWorkspace {
+                            source,
+                            identity: None,
+                            error: format!("{e:#}"),
+                        },
+                    },
+                },
+            )
+            .collect::<Vec<_>>()
+    })
+    .await?;
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+struct SlackTokenInput {
     token: String,
 }
 
-/// Connection test: who the token belongs to, and missing scopes.
-async fn test_slack(
+/// Tests a token and, if it works, stores it (one per workspace).
+async fn add_slack_token(
     State(state): State<Shared>,
-    Json(input): Json<SlackTestInput>,
+    Json(input): Json<SlackTokenInput>,
 ) -> ApiResult<slack::Identity> {
-    let config = crate::config::SlackConfig {
-        token_env: input.token_env,
-        ..Default::default()
-    };
-    let typed = input.token.trim();
-    let client = if !typed.is_empty() && config.token_env.trim().is_empty() {
-        slack::Client::new(typed)
-    } else {
-        slack::Client::from_config(&state.home, &config)
-    };
-    let Some(client) = client else {
-        let problem = slack::setup_problem(&state.home, &config).unwrap_or_default();
-        return Err(StoreError::Invalid(problem).into());
-    };
+    let token = input.token.trim().to_string();
+    let client = slack::Client::new(&token)
+        .ok_or_else(|| StoreError::Invalid("enter a Slack user token (xoxp-…)".into()))?;
     let identity = tokio::task::spawn_blocking(move || client.identity())
         .await?
         .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
+    let _guard = state.write_lock.lock().await;
+    slack::add_token(&state.home, &token)?;
     Ok(Json(identity))
+}
+
+#[derive(Deserialize)]
+struct SlackTokenIndex {
+    index: usize,
+}
+
+async fn remove_slack_token(
+    State(state): State<Shared>,
+    Json(input): Json<SlackTokenIndex>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.write_lock.lock().await;
+    slack::remove_token(&state.home, input.index)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn list_people(State(state): State<Shared>) -> ApiResult<Vec<people::Person>> {
@@ -1183,9 +1228,9 @@ async fn refresh_slack(
     store: &Store,
     scan: &crate::store::Scan,
 ) -> Result<()> {
-    let Some(client) = slack::Client::from_config(&state.home, &config.slack) else {
+    if slack::setup_problem(&state.home, &config.slack).is_some() {
         return Ok(());
-    };
+    }
     let max_age = u64::from(config.slack.poll_minutes) * 60;
     let now = now_secs();
     let mut targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1212,7 +1257,7 @@ async fn refresh_slack(
         }
     }
     if !targets.is_empty() {
-        refresh_threads(state, client, store, targets).await?;
+        refresh_threads(state, store, targets).await?;
     }
     Ok(())
 }

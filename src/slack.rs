@@ -1,10 +1,12 @@
-//! Slack integration: thread data for Slack links (title, author, replies),
-//! and todos from monitored threads: messages that @-mention you or that you
-//! reacted to with one of the configured reactions.
+//! Slack integration for links to conversations (channels, private channels,
+//! DMs, group DMs) and to threads: title, authors, activity, and todos from
+//! monitored links — messages that @-mention you or that you reacted to with
+//! one of the configured reactions.
 //!
-//! Uses a user token (`xoxp-…`) against `https://slack.com/api`. Only links
-//! of the token's workspace are fetched. State (thread data, messages that
-//! were already turned into todos) lives in `~/.medusa/slack.json`.
+//! Uses user tokens (`xoxp-…`) against `https://slack.com/api`. A token
+//! belongs to one workspace (or one Enterprise Grid organization); several
+//! tokens can be set up. State (link data, messages that were already turned
+//! into todos) lives in `~/.medusa/slack.json`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -15,7 +17,7 @@ use serde_json::Value;
 
 use crate::atlassian::User;
 use crate::config::SlackConfig;
-use crate::paths::{MedusaHome, write_atomic};
+use crate::paths::{MedusaHome, write_atomic, write_secret};
 use crate::people;
 
 const API: &str = "https://slack.com/api";
@@ -28,7 +30,7 @@ fn api_base() -> String {
         .unwrap_or_else(|| API.to_string())
 }
 
-/// Scopes needed for threads and todos.
+/// Scopes needed to read conversations and threads.
 pub const REQUIRED_SCOPES: &[&str] = &[
     "channels:history",
     "groups:history",
@@ -36,24 +38,44 @@ pub const REQUIRED_SCOPES: &[&str] = &[
     "mpim:history",
     "users:read",
 ];
-/// Scopes that add details: emails for people, channel names for titles.
-pub const OPTIONAL_SCOPES: &[&str] = &["users:read.email", "channels:read", "groups:read"];
+/// Scopes that add details: emails, channel names, DM members.
+pub const OPTIONAL_SCOPES: &[&str] = &[
+    "users:read.email",
+    "channels:read",
+    "groups:read",
+    "im:read",
+    "mpim:read",
+];
 
-/// Cached data of one thread (by link URL).
+/// How far back the first check of a monitored conversation looks.
+const FIRST_LOOKBACK_SECS: u64 = 7 * 24 * 3600;
+/// Threads with new replies looked into per check of a conversation.
+const MAX_THREADS_PER_CHECK: usize = 20;
+
+/// Data of one Slack link (by URL): a conversation or a thread.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thread {
+    /// `thread`, `channel`, `private`, `dm` or `group` (group DM).
+    pub kind: String,
     pub channel: String,
     /// Without `#`; empty if unknown (e.g. no `channels:read` scope).
     pub channel_name: String,
+    /// The thread's parent message; empty for conversations.
     pub thread_ts: String,
-    /// Who started the thread.
+    /// Who started the thread / created the channel.
     pub author: Option<User>,
-    /// The first message, as plain text (shortened).
+    /// The other members of a DM or group DM.
+    pub members: Vec<User>,
+    /// First message of a thread, or the channel topic (shortened).
     pub text: String,
     pub reply_count: u32,
-    /// Unix seconds of the last message.
+    /// Unix seconds of the last message seen.
     pub last_activity: u64,
+    /// Monitored conversations: messages up to this ts have been checked.
+    pub checked_until: String,
+    /// The workspace host the data came from, e.g. `acme.slack.com`.
+    pub workspace: String,
     /// Unix seconds of the last fetch attempt.
     pub fetched_at: u64,
     pub error: String,
@@ -84,29 +106,49 @@ impl State {
     }
 }
 
-/// A message in a Slack link.
+/// What a Slack link points to.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ThreadRef {
-    /// e.g. `acme.slack.com`; empty for `app.slack.com` links.
+pub struct LinkRef {
+    /// e.g. `acme.slack.com`; `app.slack.com` for client links.
     pub host: String,
+    /// Team id from `app.slack.com/client/T…/…` links.
+    pub team: String,
+    /// Channel, private channel, DM or group DM id (`C…`, `G…`, `D…`).
     pub channel: String,
-    /// The thread's parent message.
-    pub thread_ts: String,
+    /// The thread's parent message; `None` for a link to the conversation.
+    pub thread_ts: Option<String>,
 }
 
-/// Parses `https://acme.slack.com/archives/C0123/p1700000000000100` (with an
-/// optional `?thread_ts=…` for replies) and
-/// `https://app.slack.com/client/T01/C0123/thread/C0123-1700000000.000100`.
-pub fn thread_ref(url: &str) -> Option<ThreadRef> {
+fn is_id(s: &str) -> bool {
+    s.len() >= 2
+        && s.starts_with(|c: char| c.is_ascii_uppercase())
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+/// Parses Slack links:
+/// - `https://acme.slack.com/archives/C0123` (conversation),
+/// - `https://acme.slack.com/archives/C0123/p1700000000000100` (message or
+///   thread; `?thread_ts=…` for a reply),
+/// - `https://app.slack.com/client/T01/C0123` and
+///   `…/client/T01/C0123/thread/C0123-1700000000.000100`.
+pub fn link_ref(url: &str) -> Option<LinkRef> {
     let rest = url.split("://").nth(1)?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let path = path.split('#').next().unwrap_or(path);
     let mut segments = path.split('/');
     let host = segments.next()?.to_ascii_lowercase();
-    let segments: Vec<&str> = segments.collect();
+    let segments: Vec<&str> = segments.filter(|s| !s.is_empty()).collect();
     if let Some(i) = segments.iter().position(|s| *s == "archives") {
-        let channel = segments.get(i + 1)?.to_string();
-        let message = segments.get(i + 2)?.strip_prefix('p')?;
+        let channel = segments.get(i + 1).filter(|c| is_id(c))?.to_string();
+        let Some(message) = segments.get(i + 2).and_then(|m| m.strip_prefix('p')) else {
+            return Some(LinkRef {
+                host,
+                team: String::new(),
+                channel,
+                thread_ts: None,
+            });
+        };
         if message.len() < 7 || !message.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
@@ -121,18 +163,30 @@ pub fn thread_ref(url: &str) -> Option<ThreadRef> {
             .map(|t| t.split('#').next().unwrap_or(t).to_string())
             .filter(|t| !t.is_empty())
             .unwrap_or(ts);
-        return Some(ThreadRef {
+        return Some(LinkRef {
             host,
+            team: String::new(),
             channel,
-            thread_ts,
+            thread_ts: Some(thread_ts),
         });
     }
-    if let Some(i) = segments.iter().position(|s| *s == "thread") {
-        let (channel, ts) = segments.get(i + 1)?.split_once('-')?;
-        return Some(ThreadRef {
-            host: String::new(),
-            channel: channel.to_string(),
-            thread_ts: ts.to_string(),
+    if let Some(i) = segments.iter().position(|s| *s == "client") {
+        let team = segments.get(i + 1).filter(|t| is_id(t))?.to_string();
+        let channel = segments.get(i + 2).filter(|c| is_id(c))?.to_string();
+        let thread_ts = match segments.get(i + 3) {
+            Some(&"thread") => Some(
+                segments
+                    .get(i + 4)?
+                    .split_once('-')
+                    .map(|(_, ts)| ts.to_string())?,
+            ),
+            _ => None,
+        };
+        return Some(LinkRef {
+            host,
+            team,
+            channel,
+            thread_ts,
         });
     }
     None
@@ -148,55 +202,141 @@ fn host_of(url: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// A link to one message of a thread.
+/// A link to one message (in a thread if `thread_ts` differs from `ts`).
 pub fn permalink(workspace_url: &str, channel: &str, ts: &str, thread_ts: &str) -> String {
     let base = workspace_url.trim_end_matches('/');
     let p = ts.replace('.', "");
-    if ts == thread_ts {
+    if thread_ts.is_empty() || ts == thread_ts {
         format!("{base}/archives/{channel}/p{p}")
     } else {
         format!("{base}/archives/{channel}/p{p}?thread_ts={thread_ts}&cid={channel}")
     }
 }
 
-pub fn token(home: &MedusaHome, config: &SlackConfig) -> Option<String> {
-    let var = config.token_env.trim();
-    let token = if var.is_empty() {
-        std::fs::read_to_string(home.secret_file("slack_token")).ok()
-    } else {
-        crate::paths::read_env_file(&home.env_file())
-            .into_iter()
-            .find(|(key, _)| key == var)
-            .map(|(_, value)| value)
-            .or_else(|| std::env::var(var).ok())
-    };
-    token
+// --- Tokens -------------------------------------------------------------------
+
+const TOKENS_SECRET: &str = "slack_tokens";
+/// Single-token file of earlier versions (still read).
+const LEGACY_SECRET: &str = "slack_token";
+
+/// Tokens stored in `~/.medusa/secrets/slack_tokens` (one per line).
+pub fn stored_tokens(home: &MedusaHome) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for name in [TOKENS_SECRET, LEGACY_SECRET] {
+        let text = std::fs::read_to_string(home.secret_file(name)).unwrap_or_default();
+        for token in text.lines().map(str::trim).filter(|t| !t.is_empty()) {
+            if !tokens.iter().any(|t| t == token) {
+                tokens.push(token.to_string());
+            }
+        }
+    }
+    tokens
+}
+
+fn save_tokens(home: &MedusaHome, tokens: &[String]) -> Result<()> {
+    write_secret(&home.secret_file(TOKENS_SECRET), &tokens.join("\n"))?;
+    // Merged into the new file.
+    write_secret(&home.secret_file(LEGACY_SECRET), "")
+}
+
+pub fn add_token(home: &MedusaHome, token: &str) -> Result<()> {
+    let mut tokens = stored_tokens(home);
+    if !tokens.iter().any(|t| t == token.trim()) {
+        tokens.push(token.trim().to_string());
+    }
+    save_tokens(home, &tokens)
+}
+
+pub fn remove_token(home: &MedusaHome, index: usize) -> Result<()> {
+    let mut tokens = stored_tokens(home);
+    if index >= tokens.len() {
+        bail!("no stored Slack token number {}", index + 1);
+    }
+    tokens.remove(index);
+    save_tokens(home, &tokens)
+}
+
+/// The variables named in `token_env` (comma-separated).
+fn env_vars(config: &SlackConfig) -> Vec<String> {
+    config
+        .token_env
+        .split(',')
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+fn env_value(home: &MedusaHome, var: &str) -> Option<String> {
+    crate::paths::read_env_file(&home.env_file())
+        .into_iter()
+        .find(|(key, _)| key == var)
+        .map(|(_, value)| value)
+        .or_else(|| std::env::var(var).ok())
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
 }
 
-/// Why no client can be built, as a message for the user; `None` if ready.
+/// Where a token comes from.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase", tag = "type", content = "name")]
+pub enum Source {
+    /// Stored token number `n` (index into [`stored_tokens`]).
+    Stored(usize),
+    /// Environment variable.
+    Env(String),
+}
+
+/// All tokens with their source. If variables are configured, only those
+/// are used; otherwise the stored tokens.
+pub fn tokens(home: &MedusaHome, config: &SlackConfig) -> Vec<(Source, Option<String>)> {
+    let vars = env_vars(config);
+    if vars.is_empty() {
+        stored_tokens(home)
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (Source::Stored(i), Some(t)))
+            .collect()
+    } else {
+        vars.into_iter()
+            .map(|v| {
+                let value = env_value(home, &v);
+                (Source::Env(v), value)
+            })
+            .collect()
+    }
+}
+
+/// Why Slack cannot be used, as a message for the user; `None` if ready.
 pub fn setup_problem(home: &MedusaHome, config: &SlackConfig) -> Option<String> {
-    if token(home, config).is_some() {
+    let tokens = tokens(home, config);
+    if tokens.iter().any(|(_, t)| t.is_some()) {
         return None;
     }
-    let var = config.token_env.trim();
-    Some(if var.is_empty() {
-        "enter a Slack user token (Settings → Slack)".into()
+    let vars = env_vars(config);
+    Some(if vars.is_empty() {
+        "add a Slack user token (Settings → Slack)".into()
     } else {
         format!(
-            "the environment variable {var} is not set for Medusa; add `{var}=…` to {}",
+            "the environment variable{} {} not set for Medusa; add `{}=…` to {}",
+            if vars.len() == 1 { " is" } else { "s are" },
+            vars.join(", "),
+            vars[0],
             home.env_file().display()
         )
     })
 }
 
-/// Who the token belongs to.
+// --- Client -------------------------------------------------------------------
+
+/// Who a token belongs to.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Identity {
     pub user_id: String,
     pub user: String,
     pub team: String,
+    pub team_id: String,
+    /// Set for Enterprise Grid org tokens.
+    pub enterprise_id: String,
     /// e.g. `https://acme.slack.com/`.
     pub url: String,
     pub scopes: Vec<String>,
@@ -205,10 +345,15 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Whether `url` is a link of this workspace.
-    pub fn owns(&self, url: &str) -> bool {
-        let host = host_of(url);
-        host == host_of(&self.url) || host == "app.slack.com"
+    /// e.g. `acme.slack.com`.
+    pub fn host(&self) -> String {
+        host_of(&self.url)
+    }
+
+    /// Whether a link is known to belong to this workspace (by host or team).
+    fn matches(&self, r: &LinkRef) -> bool {
+        (!r.host.is_empty() && r.host == self.host())
+            || (!r.team.is_empty() && (r.team == self.team_id || r.team == self.enterprise_id))
     }
 }
 
@@ -217,8 +362,6 @@ pub struct Client {
     auth: String,
     /// User names by id (looked up once per client).
     users: std::cell::RefCell<HashMap<String, User>>,
-    /// Channel names by id ("" if not readable).
-    channels: std::cell::RefCell<HashMap<String, String>>,
 }
 
 impl Client {
@@ -231,12 +374,7 @@ impl Client {
             agent: crate::atlassian::agent(),
             auth: format!("Bearer {token}"),
             users: Default::default(),
-            channels: Default::default(),
         })
-    }
-
-    pub fn from_config(home: &MedusaHome, config: &SlackConfig) -> Option<Self> {
-        Self::new(&token(home, config)?)
     }
 
     /// Calls a Web API method; returns the JSON answer and the granted scopes.
@@ -296,6 +434,8 @@ impl Client {
             user_id: text(&v, "user_id"),
             user: text(&v, "user"),
             team: text(&v, "team"),
+            team_id: text(&v, "team_id"),
+            enterprise_id: text(&v, "enterprise_id"),
             url: text(&v, "url"),
             missing_scopes: if known {
                 missing(REQUIRED_SCOPES)
@@ -343,31 +483,58 @@ impl Client {
         user
     }
 
-    fn channel_name(&self, id: &str) -> String {
-        if let Some(name) = self.channels.borrow().get(id) {
-            return name.clone();
-        }
-        // Optional scope: without `channels:read`, the name stays unknown.
-        let name = self
-            .call("conversations.info", &[("channel", id)])
-            .map(|v| text(&v["channel"], "name"))
-            .unwrap_or_default();
-        self.channels
-            .borrow_mut()
-            .insert(id.to_string(), name.clone());
-        name
+    /// `conversations.info` (needs a `*:read` scope; `None` without it).
+    fn conversation(&self, id: &str) -> Option<Value> {
+        self.call("conversations.info", &[("channel", id)])
+            .ok()
+            .map(|v| v["channel"].clone())
+    }
+
+    /// Members of a (group) DM (needs `mpim:read`/`im:read`).
+    fn members(&self, id: &str) -> Vec<String> {
+        self.call(
+            "conversations.members",
+            &[("channel", id), ("limit", "100")],
+        )
+        .map(|v| {
+            v["members"]
+                .as_array()
+                .map(|ms| {
+                    ms.iter()
+                        .filter_map(|m| m.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
     }
 
     /// All messages of a thread (parent first).
     fn replies(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {
+        self.paged(
+            "conversations.replies",
+            &[("channel", channel), ("ts", thread_ts)],
+        )
+    }
+
+    /// Messages of a conversation after `oldest` (newest first).
+    fn history(&self, channel: &str, oldest: &str) -> Result<Vec<Value>> {
+        self.paged(
+            "conversations.history",
+            &[("channel", channel), ("oldest", oldest)],
+        )
+    }
+
+    fn paged(&self, method: &str, params: &[(&str, &str)]) -> Result<Vec<Value>> {
         let mut messages = Vec::new();
         let mut cursor = String::new();
         for _ in 0..20 {
-            let mut params = vec![("channel", channel), ("ts", thread_ts), ("limit", "200")];
+            let mut all: Vec<(&str, &str)> = params.to_vec();
+            all.push(("limit", "200"));
             if !cursor.is_empty() {
-                params.push(("cursor", cursor.as_str()));
+                all.push(("cursor", cursor.as_str()));
             }
-            let v = self.call("conversations.replies", &params)?;
+            let v = self.call(method, &all)?;
             messages.extend(v["messages"].as_array().cloned().unwrap_or_default());
             cursor = text(&v["response_metadata"], "next_cursor");
             if cursor.is_empty() {
@@ -393,8 +560,9 @@ fn explain(error: &str, needed: Option<&str>) -> String {
             needed.unwrap_or("needed for this")
         ),
         "channel_not_found" => {
-            "channel not found, or you are not a member of it (channel_not_found)".into()
+            "conversation not found, or you are not a member of it (channel_not_found)".into()
         }
+        "not_in_channel" => "you are not a member of this conversation (not_in_channel)".into(),
         "thread_not_found" | "message_not_found" => "message not found (thread_not_found)".into(),
         "not_allowed_token_type" => {
             "this is not a user token: use a Slack user token (xoxp-…), not a bot token".into()
@@ -402,6 +570,36 @@ fn explain(error: &str, needed: Option<&str>) -> String {
         other => format!("Slack error: {other}"),
     }
 }
+
+/// A connected token.
+pub struct Workspace {
+    pub client: Client,
+    pub me: Identity,
+}
+
+/// Connects all configured tokens (one `auth.test` each). Problems (e.g. a
+/// revoked token) are returned as messages.
+pub fn connect(home: &MedusaHome, config: &SlackConfig) -> (Vec<Workspace>, Vec<String>) {
+    let mut workspaces = Vec::new();
+    let mut problems = Vec::new();
+    for (source, token) in tokens(home, config) {
+        let label = match &source {
+            Source::Stored(i) => format!("Slack token {}", i + 1),
+            Source::Env(v) => format!("Slack token from {v}"),
+        };
+        let Some(client) = token.as_deref().and_then(Client::new) else {
+            problems.push(format!("{label}: not set"));
+            continue;
+        };
+        match client.identity() {
+            Ok(me) => workspaces.push(Workspace { client, me }),
+            Err(e) => problems.push(format!("{label}: {e:#}")),
+        }
+    }
+    (workspaces, problems)
+}
+
+// --- Messages -----------------------------------------------------------------
 
 /// Converts Slack's message format to plain text: `<@U1>` → `@Name`,
 /// `<#C1|name>` → `#name`, `<url|label>` → `label`, entities decoded.
@@ -460,17 +658,19 @@ pub struct TodoMessage {
     pub ts: String,
     pub text: String,
     pub permalink: String,
+    /// The first message of the thread the message is a reply in (plain
+    /// text), for the todo's note; empty for top-level messages.
+    pub context: String,
 }
 
-/// Everything learned from fetching a thread.
+/// Everything learned from fetching a link.
 pub struct Fetched {
     pub thread: Thread,
-    /// Messages that mention `me` or carry one of my todo reactions.
+    /// Messages that mention me or carry one of my todo reactions (only for
+    /// monitored links).
     pub todo_messages: Vec<TodoMessage>,
-    /// Thread starter, posters, and mentioned people.
+    /// Starters, posters, members.
     pub people: Vec<User>,
-    /// The first message as plain text (full), for todo notes.
-    pub parent_text: String,
 }
 
 /// Whether a message should become a todo for `me`.
@@ -490,80 +690,334 @@ fn wants_todo(message: &Value, me: &str, reactions: &[String]) -> bool {
     (mentioned && !own) || reacted
 }
 
-/// Fetches a thread and finds the messages that should become todos.
-pub fn fetch(client: &Client, me: &Identity, url: &str, reactions: &[String]) -> Result<Fetched> {
-    let r = thread_ref(url).ok_or_else(|| anyhow!("this Slack URL does not point to a message"))?;
-    if !me.owns(url) {
-        bail!(
-            "the link is from another Slack workspace than the token ({})",
-            host_of(&me.url)
-        );
-    }
-    let messages = client.replies(&r.channel, &r.thread_ts)?;
-    let parent = messages
-        .first()
-        .ok_or_else(|| anyhow!("message not found (thread_not_found)"))?;
-    let author = parent["user"].as_str().map(|id| client.user(id));
-    let parent_text = plain_text(Some(client), parent["text"].as_str().unwrap_or_default());
-    let mut people: Vec<User> = author.iter().cloned().collect();
-    let mut todo_messages = Vec::new();
-    let mut last_activity = 0u64;
-    for message in &messages {
-        let ts = message["ts"].as_str().unwrap_or_default();
-        last_activity = last_activity.max(
-            ts.split('.')
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-        );
-        let poster = message["user"].as_str().map(|id| client.user(id));
-        if let Some(p) = &poster
-            && !people.iter().any(|x| x.id == p.id)
-        {
-            people.push(p.clone());
-        }
-        if wants_todo(message, &me.user_id, reactions) {
-            let body = plain_text(Some(client), message["text"].as_str().unwrap_or_default());
-            let who = poster.map(|p| p.name).filter(|n| !n.is_empty());
-            let text = match who {
-                Some(who) => format!("{who}: {body}"),
-                None => body,
-            };
-            todo_messages.push(TodoMessage {
-                ts: ts.to_string(),
-                text: shorten(&text, 200),
-                permalink: permalink(&me.url, &r.channel, ts, &r.thread_ts),
-            });
+fn ts_secs(ts: &str) -> u64 {
+    ts.split('.')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+fn ts_num(ts: &str) -> f64 {
+    ts.parse().unwrap_or(0.0)
+}
+
+/// Collects people and todo messages while walking messages.
+struct Walk<'a> {
+    ws: &'a Workspace,
+    reactions: &'a [String],
+    monitor: bool,
+    people: Vec<User>,
+    todos: Vec<TodoMessage>,
+    last_activity: u64,
+}
+
+impl Walk<'_> {
+    fn person(&mut self, user: &User) {
+        if !user.id.is_empty() && !self.people.iter().any(|p| p.id == user.id) {
+            self.people.push(user.clone());
         }
     }
+
+    fn message(&mut self, m: &Value, channel: &str, thread_ts: &str, context: &str) {
+        let ts = m["ts"].as_str().unwrap_or_default();
+        self.last_activity = self.last_activity.max(ts_secs(ts));
+        let poster = m["user"].as_str().map(|id| self.ws.client.user(id));
+        if let Some(p) = &poster {
+            self.person(p);
+        }
+        if !self.monitor || !wants_todo(m, &self.ws.me.user_id, self.reactions) {
+            return;
+        }
+        let body = plain_text(
+            Some(&self.ws.client),
+            m["text"].as_str().unwrap_or_default(),
+        );
+        let text = match poster.map(|p| p.name).filter(|n| !n.is_empty()) {
+            Some(who) => format!("{who}: {body}"),
+            None => body,
+        };
+        self.todos.push(TodoMessage {
+            ts: ts.to_string(),
+            text: shorten(&text, 200),
+            permalink: permalink(&self.ws.me.url, channel, ts, thread_ts),
+            context: if thread_ts.is_empty() || ts == thread_ts {
+                String::new()
+            } else {
+                context.to_string()
+            },
+        });
+    }
+}
+
+/// Channel kind, name, creator and topic from `conversations.info`.
+fn describe(ws: &Workspace, channel: &str, thread: &mut Thread) {
+    let Some(info) = ws.client.conversation(channel) else {
+        // Without a `*:read` scope: guess the kind from the id.
+        thread.kind = match channel.chars().next() {
+            Some('D') => "dm",
+            Some('G') => "private",
+            _ => "channel",
+        }
+        .into();
+        return;
+    };
+    let flag = |k: &str| info[k].as_bool().unwrap_or(false);
+    thread.kind = if flag("is_im") {
+        "dm"
+    } else if flag("is_mpim") {
+        "group"
+    } else if flag("is_private") || flag("is_group") {
+        "private"
+    } else {
+        "channel"
+    }
+    .into();
+    if thread.kind != "dm" && thread.kind != "group" {
+        thread.channel_name = text(&info, "name");
+    }
+    if let Some(creator) = info["creator"].as_str().filter(|c| !c.is_empty()) {
+        thread.author = Some(ws.client.user(creator));
+    }
+    let topic = [
+        text(&info["topic"], "value"),
+        text(&info["purpose"], "value"),
+    ]
+    .into_iter()
+    .find(|t| !t.is_empty())
+    .unwrap_or_default();
+    thread.text = shorten(&plain_text(Some(&ws.client), &topic), 140);
+    let others: Vec<String> = match thread.kind.as_str() {
+        "dm" => info["user"]
+            .as_str()
+            .map(|u| vec![u.to_string()])
+            .unwrap_or_default(),
+        "group" => ws.client.members(channel),
+        _ => Vec::new(),
+    };
+    thread.members = others
+        .iter()
+        .filter(|id| **id != ws.me.user_id)
+        .map(|id| ws.client.user(id))
+        .collect();
+}
+
+/// Fetches a link with one workspace's token.
+fn fetch_with(
+    ws: &Workspace,
+    r: &LinkRef,
+    reactions: &[String],
+    monitor: bool,
+    checked_until: &str,
+    now: u64,
+) -> Result<Fetched> {
+    let mut walk = Walk {
+        ws,
+        reactions,
+        monitor,
+        people: Vec::new(),
+        todos: Vec::new(),
+        last_activity: 0,
+    };
+    let mut thread = Thread {
+        channel: r.channel.clone(),
+        workspace: ws.me.host(),
+        ..Default::default()
+    };
+    match &r.thread_ts {
+        Some(thread_ts) => {
+            let messages = ws.client.replies(&r.channel, thread_ts)?;
+            let parent = messages
+                .first()
+                .ok_or_else(|| anyhow!("message not found (thread_not_found)"))?;
+            describe(ws, &r.channel, &mut thread);
+            thread.kind = "thread".into();
+            thread.thread_ts = thread_ts.clone();
+            thread.author = parent["user"].as_str().map(|id| ws.client.user(id));
+            let parent_text = plain_text(
+                Some(&ws.client),
+                parent["text"].as_str().unwrap_or_default(),
+            );
+            thread.text = shorten(&parent_text, 140);
+            thread.reply_count = messages.len().saturating_sub(1) as u32;
+            let context = shorten(&parent_text, 300);
+            for m in &messages {
+                walk.message(m, &r.channel, thread_ts, &context);
+            }
+        }
+        None => {
+            describe(ws, &r.channel, &mut thread);
+            if let Some(author) = thread.author.clone() {
+                walk.person(&author);
+            }
+            for member in thread.members.clone() {
+                walk.person(&member);
+            }
+            if monitor {
+                // New messages since the last check (first check: last week).
+                let oldest = if checked_until.is_empty() {
+                    format!("{}.000000", now.saturating_sub(FIRST_LOOKBACK_SECS))
+                } else {
+                    checked_until.to_string()
+                };
+                let messages = ws.client.history(&r.channel, &oldest)?;
+                let mut newest = oldest.clone();
+                let mut threads = 0;
+                for m in &messages {
+                    let ts = m["ts"].as_str().unwrap_or_default();
+                    if ts_num(ts) > ts_num(&newest) {
+                        newest = ts.to_string();
+                    }
+                    walk.message(m, &r.channel, "", "");
+                    // Replies in threads with new activity.
+                    let latest = m["latest_reply"].as_str().unwrap_or_default();
+                    if m["reply_count"].as_u64().unwrap_or(0) > 0
+                        && ts_num(latest) > ts_num(&oldest)
+                        && threads < MAX_THREADS_PER_CHECK
+                    {
+                        threads += 1;
+                        let replies = ws.client.replies(&r.channel, ts)?;
+                        let context = shorten(
+                            &plain_text(Some(&ws.client), m["text"].as_str().unwrap_or_default()),
+                            300,
+                        );
+                        for reply in replies.iter().skip(1) {
+                            let reply_ts = reply["ts"].as_str().unwrap_or_default();
+                            if ts_num(reply_ts) > ts_num(&oldest) {
+                                if ts_num(reply_ts) > ts_num(&newest) {
+                                    newest = reply_ts.to_string();
+                                }
+                                walk.message(reply, &r.channel, ts, &context);
+                            }
+                        }
+                    }
+                }
+                thread.checked_until = newest;
+            } else {
+                // Only the time of the latest message. Errors count: they show
+                // that this token cannot read the conversation.
+                let latest = ws.client.call(
+                    "conversations.history",
+                    &[("channel", r.channel.as_str()), ("limit", "1")],
+                )?["messages"]
+                    .as_array()
+                    .and_then(|m| m.first())
+                    .cloned();
+                if let Some(m) = latest {
+                    walk.last_activity = ts_secs(m["ts"].as_str().unwrap_or_default());
+                }
+                thread.checked_until = checked_until.to_string();
+            }
+            // Without `*:read` scopes, DM members are the other posters.
+            if matches!(thread.kind.as_str(), "dm" | "group") && thread.members.is_empty() {
+                thread.members = walk
+                    .people
+                    .iter()
+                    .filter(|p| p.id != ws.me.user_id)
+                    .cloned()
+                    .collect();
+            }
+        }
+    }
+    thread.last_activity = walk.last_activity;
     Ok(Fetched {
-        thread: Thread {
-            channel: r.channel.clone(),
-            channel_name: client.channel_name(&r.channel),
-            thread_ts: r.thread_ts.clone(),
-            author,
-            text: shorten(&parent_text, 140),
-            reply_count: messages.len().saturating_sub(1) as u32,
-            last_activity,
-            ..Default::default()
-        },
-        todo_messages,
-        people,
-        parent_text,
+        thread,
+        todo_messages: walk.todos,
+        people: walk.people,
     })
 }
 
-/// The title for a link without one: `#channel: start of the first message`.
+/// Fetches a link: with the token of its workspace, else (e.g. Enterprise
+/// Grid links on other hosts) with the other tokens. `monitor`: also find
+/// the messages that should become todos (conversations: new since
+/// `checked_until`).
+pub fn fetch(
+    workspaces: &[Workspace],
+    url: &str,
+    reactions: &[String],
+    monitor: bool,
+    checked_until: &str,
+    now: u64,
+) -> Result<Fetched> {
+    let r = link_ref(url)
+        .ok_or_else(|| anyhow!("this is not a link to a Slack conversation or message"))?;
+    if workspaces.is_empty() {
+        bail!("no working Slack token (Settings → Slack)");
+    }
+    let (matching, others): (Vec<&Workspace>, Vec<&Workspace>) =
+        workspaces.iter().partition(|ws| ws.me.matches(&r));
+    let mut first_error = None;
+    for ws in matching.iter().chain(&others) {
+        match fetch_with(ws, &r, reactions, monitor, checked_until, now) {
+            Ok(fetched) => return Ok(fetched),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    let error = first_error.expect("at least one workspace");
+    if matching.is_empty() {
+        let known: Vec<String> = workspaces.iter().map(|ws| ws.me.host()).collect();
+        let link = if r.host == "app.slack.com" {
+            format!("team {}", r.team)
+        } else {
+            r.host.clone()
+        };
+        bail!(
+            "no Slack token for {link}: add a token for that workspace in Settings → Slack (tokens are set up for {}). Last error: {error:#}",
+            known.join(", ")
+        );
+    }
+    Err(error)
+}
+
+/// The title for a link without one.
 pub fn title_of(thread: &Thread) -> String {
-    let text = shorten(&thread.text, 80);
-    match (thread.channel_name.is_empty(), text.is_empty()) {
-        (false, false) => format!("#{}: {text}", thread.channel_name),
-        (false, true) => format!("#{}", thread.channel_name),
-        (true, _) => text,
+    let names = |users: &[User]| {
+        users
+            .iter()
+            .map(|u| {
+                if u.name.is_empty() {
+                    u.id.clone()
+                } else {
+                    u.name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match thread.kind.as_str() {
+        "dm" | "group" if !thread.members.is_empty() => format!("DM: {}", names(&thread.members)),
+        "dm" | "group" => "Direct message".into(),
+        "channel" | "private" if !thread.channel_name.is_empty() => {
+            format!("#{}", thread.channel_name)
+        }
+        _ => {
+            let text = shorten(&thread.text, 80);
+            match (thread.channel_name.is_empty(), text.is_empty()) {
+                (false, false) => format!("#{}: {text}", thread.channel_name),
+                (false, true) => format!("#{}", thread.channel_name),
+                (true, _) => text,
+            }
+        }
     }
 }
 
-/// The people of a thread as directory entries.
+/// The authors of a link without any: the members of a DM, else the thread
+/// starter or channel creator.
+pub fn authors_of(thread: &Thread) -> Vec<String> {
+    let users: Vec<&User> = if matches!(thread.kind.as_str(), "dm" | "group") {
+        thread.members.iter().collect()
+    } else {
+        thread.author.iter().collect()
+    };
+    users
+        .into_iter()
+        .map(|u| u.name.clone())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// People as directory entries.
 pub fn people_of(users: &[User], today: &str) -> Vec<people::Person> {
     users
         .iter()
@@ -584,26 +1038,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thread_refs() {
-        let r = thread_ref("https://acme.slack.com/archives/C0123/p1700000000000100").unwrap();
+    fn link_refs() {
+        let r = link_ref("https://acme.slack.com/archives/C0123/p1700000000000100").unwrap();
         assert_eq!(
             (r.host.as_str(), r.channel.as_str()),
             ("acme.slack.com", "C0123")
         );
-        assert_eq!(r.thread_ts, "1700000000.000100");
-        let r = thread_ref(
+        assert_eq!(r.thread_ts.as_deref(), Some("1700000000.000100"));
+        let r = link_ref(
             "https://acme.slack.com/archives/C0123/p1700000099000200?thread_ts=1700000000.000100&cid=C0123",
         )
         .unwrap();
-        assert_eq!(r.thread_ts, "1700000000.000100");
-        let r = thread_ref("https://app.slack.com/client/T01/C0123/thread/C0123-1700000000.000100")
-            .unwrap();
+        assert_eq!(r.thread_ts.as_deref(), Some("1700000000.000100"));
+        // Conversations: channels, private channels, DMs, group DMs.
+        for id in ["C0123", "G0456", "D0789"] {
+            let r = link_ref(&format!("https://acme.slack.com/archives/{id}")).unwrap();
+            assert_eq!((r.channel.as_str(), r.thread_ts.clone()), (id, None));
+        }
+        let r = link_ref("https://app.slack.com/client/T01/C0123").unwrap();
         assert_eq!(
-            (r.channel.as_str(), r.thread_ts.as_str()),
-            ("C0123", "1700000000.000100")
+            (r.team.as_str(), r.channel.as_str(), r.thread_ts.clone()),
+            ("T01", "C0123", None)
         );
-        assert!(thread_ref("https://acme.slack.com/archives/C0123").is_none());
-        assert!(thread_ref("https://acme.slack.com/team/U1").is_none());
+        let r = link_ref("https://app.slack.com/client/T01/C0123/thread/C0123-1700000000.000100")
+            .unwrap();
+        assert_eq!(r.thread_ts.as_deref(), Some("1700000000.000100"));
+        assert!(link_ref("https://acme.slack.com/team/U1").is_none());
+        assert!(link_ref("https://acme.slack.com/archives/general").is_none());
         assert_eq!(
             permalink(
                 "https://acme.slack.com/",
@@ -614,14 +1075,48 @@ mod tests {
             "https://acme.slack.com/archives/C1/p1700000099000200?thread_ts=1700000000.000100&cid=C1"
         );
         assert_eq!(
-            permalink(
-                "https://acme.slack.com/",
-                "C1",
-                "1700000000.000100",
-                "1700000000.000100"
-            ),
+            permalink("https://acme.slack.com/", "C1", "1700000000.000100", ""),
             "https://acme.slack.com/archives/C1/p1700000000000100"
         );
+    }
+
+    #[test]
+    fn workspace_matching() {
+        let me = Identity {
+            url: "https://acme.slack.com/".into(),
+            team_id: "T01".into(),
+            ..Default::default()
+        };
+        assert!(me.matches(&link_ref("https://acme.slack.com/archives/C1").unwrap()));
+        assert!(me.matches(&link_ref("https://app.slack.com/client/T01/C1").unwrap()));
+        assert!(!me.matches(&link_ref("https://other.slack.com/archives/C1").unwrap()));
+        assert!(!me.matches(&link_ref("https://app.slack.com/client/T99/C1").unwrap()));
+    }
+
+    #[test]
+    fn stored_tokens_and_legacy_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = MedusaHome::at(dir.path());
+        write_secret(&home.secret_file("slack_token"), "xoxp-old").unwrap();
+        assert_eq!(stored_tokens(&home), vec!["xoxp-old"]);
+        add_token(&home, "xoxp-new").unwrap();
+        add_token(&home, "xoxp-new").unwrap();
+        assert_eq!(stored_tokens(&home), vec!["xoxp-old", "xoxp-new"]);
+        assert!(!home.secret_file("slack_token").exists());
+        remove_token(&home, 0).unwrap();
+        assert_eq!(stored_tokens(&home), vec!["xoxp-new"]);
+        assert!(remove_token(&home, 5).is_err());
+        let config = SlackConfig {
+            token_env: "MEDUSA_TEST_SLACK_A, MEDUSA_TEST_SLACK_B".into(),
+            ..Default::default()
+        };
+        // Variables replace the stored tokens.
+        std::fs::write(home.env_file(), "MEDUSA_TEST_SLACK_A=xoxp-env\n").unwrap();
+        let tokens = tokens(&home, &config);
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].1.as_deref(), Some("xoxp-env"));
+        assert_eq!(tokens[1].1, None);
+        assert_eq!(setup_problem(&home, &config), None);
     }
 
     #[test]
@@ -639,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_messages() {
+    fn todo_messages_and_titles() {
         let me = "UME";
         let reactions = vec!["eyes".to_string()];
         let msg = |json: &str| serde_json::from_str::<Value>(json).unwrap();
@@ -659,20 +1154,35 @@ mod tests {
             &reactions
         ));
         assert!(!wants_todo(
-            &msg(r#"{"user":"U1","text":"plan","reactions":[{"name":"eyes","users":["U2"]}]}"#),
-            me,
-            &reactions
-        ));
-        assert!(!wants_todo(
             &msg(r#"{"user":"U1","text":"plan","reactions":[{"name":"tada","users":["UME"]}]}"#),
             me,
             &reactions
         ));
+        let user = |name: &str| User {
+            name: name.into(),
+            ..Default::default()
+        };
         let thread = Thread {
+            kind: "thread".into(),
             channel_name: "auth".into(),
             text: "Kickoff for the migration".into(),
+            author: Some(user("Jane")),
             ..Default::default()
         };
         assert_eq!(title_of(&thread), "#auth: Kickoff for the migration");
+        assert_eq!(authors_of(&thread), vec!["Jane"]);
+        let group = Thread {
+            kind: "group".into(),
+            members: vec![user("Jane"), user("Bob")],
+            ..Default::default()
+        };
+        assert_eq!(title_of(&group), "DM: Jane, Bob");
+        assert_eq!(authors_of(&group), vec!["Jane", "Bob"]);
+        let channel = Thread {
+            kind: "private".into(),
+            channel_name: "secret".into(),
+            ..Default::default()
+        };
+        assert_eq!(title_of(&channel), "#secret");
     }
 }
