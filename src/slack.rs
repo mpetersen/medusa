@@ -37,6 +37,8 @@ pub const REQUIRED_SCOPES: &[&str] = &[
     "im:history",
     "mpim:history",
     "users:read",
+    // Your reactions (todo reactions on messages of any age).
+    "reactions:read",
 ];
 /// Scopes that add details: emails, channel names, DM members.
 pub const OPTIONAL_SCOPES: &[&str] = &[
@@ -56,7 +58,8 @@ const MAX_THREADS_PER_CHECK: usize = 20;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thread {
-    /// `thread`, `channel`, `private`, `dm` or `group` (group DM).
+    /// `thread`, `channel`, `private`, `dm`, `group` (group DM), or `unknown`
+    /// (no `channels:read`/`groups:read`/`mpim:read` scope to tell).
     pub kind: String,
     pub channel: String,
     /// Without `#`; empty if unknown (e.g. no `channels:read` scope).
@@ -362,6 +365,8 @@ pub struct Client {
     auth: String,
     /// User names by id (looked up once per client).
     users: std::cell::RefCell<HashMap<String, User>>,
+    /// Messages I reacted to (`reactions.list`, fetched once per client).
+    my_reactions: std::cell::OnceCell<Vec<Value>>,
 }
 
 impl Client {
@@ -374,6 +379,7 @@ impl Client {
             agent: crate::atlassian::agent(),
             auth: format!("Bearer {token}"),
             users: Default::default(),
+            my_reactions: Default::default(),
         })
     }
 
@@ -523,6 +529,31 @@ impl Client {
             "conversations.history",
             &[("channel", channel), ("oldest", oldest)],
         )
+    }
+
+    /// The messages I reacted to, most recent reactions first (up to 300;
+    /// needs `reactions:read`, empty without it). Items look like
+    /// `{"type": "message", "channel": "C…", "message": {…}}`.
+    fn my_reactions(&self) -> &[Value] {
+        self.my_reactions.get_or_init(|| {
+            let mut items = Vec::new();
+            let mut cursor = String::new();
+            for _ in 0..3 {
+                let mut params = vec![("full", "true"), ("limit", "100")];
+                if !cursor.is_empty() {
+                    params.push(("cursor", cursor.as_str()));
+                }
+                let Ok(v) = self.call("reactions.list", &params) else {
+                    break;
+                };
+                items.extend(v["items"].as_array().cloned().unwrap_or_default());
+                cursor = text(&v["response_metadata"], "next_cursor");
+                if cursor.is_empty() {
+                    break;
+                }
+            }
+            items
+        })
     }
 
     fn paged(&self, method: &str, params: &[(&str, &str)]) -> Result<Vec<Value>> {
@@ -752,11 +783,12 @@ impl Walk<'_> {
 /// Channel kind, name, creator and topic from `conversations.info`.
 fn describe(ws: &Workspace, channel: &str, thread: &mut Thread) {
     let Some(info) = ws.client.conversation(channel) else {
-        // Without a `*:read` scope: guess the kind from the id.
-        thread.kind = match channel.chars().next() {
-            Some('D') => "dm",
-            Some('G') => "private",
-            _ => "channel",
+        // Without the `*:read` scopes, only `D…` ids are known to be (1:1)
+        // DMs; `C…`/`G…` can be channels, private channels or group DMs.
+        thread.kind = if channel.starts_with('D') {
+            "dm"
+        } else {
+            "unknown"
         }
         .into();
         return;
@@ -907,15 +939,53 @@ fn fetch_with(
                 }
                 thread.checked_until = checked_until.to_string();
             }
-            // Without `*:read` scopes, DM members are the other posters.
+            // Without `im:read`/`mpim:read`, DM members are the other people
+            // who posted (in the last 100 messages).
             if matches!(thread.kind.as_str(), "dm" | "group") && thread.members.is_empty() {
-                thread.members = walk
-                    .people
-                    .iter()
-                    .filter(|p| p.id != ws.me.user_id)
-                    .cloned()
-                    .collect();
+                let recent = ws.client.call(
+                    "conversations.history",
+                    &[("channel", r.channel.as_str()), ("limit", "100")],
+                )?;
+                let mut members: Vec<User> = Vec::new();
+                for m in recent["messages"].as_array().into_iter().flatten() {
+                    let Some(id) = m["user"].as_str().filter(|id| *id != ws.me.user_id) else {
+                        continue;
+                    };
+                    if !members.iter().any(|u| u.id == id) {
+                        let user = ws.client.user(id);
+                        walk.person(&user);
+                        members.push(user);
+                    }
+                }
+                thread.members = members;
             }
+        }
+    }
+    // Todo reactions can be added to messages of any age, which the checks
+    // above (new messages only, for conversations) miss.
+    if monitor {
+        for item in ws.client.my_reactions() {
+            let m = &item["message"];
+            let ts = m["ts"].as_str().unwrap_or_default();
+            let in_link = item["channel"].as_str() == Some(r.channel.as_str())
+                && match &r.thread_ts {
+                    Some(thread_ts) => {
+                        ts == thread_ts || m["thread_ts"].as_str() == Some(thread_ts.as_str())
+                    }
+                    None => true,
+                };
+            if item["type"].as_str() != Some("message")
+                || !in_link
+                || walk.todos.iter().any(|t| t.ts == ts)
+            {
+                continue;
+            }
+            let thread_ts = m["thread_ts"].as_str().unwrap_or_default().to_string();
+            let context = match &r.thread_ts {
+                Some(t) if *t == thread_ts => thread.text.clone(),
+                _ => String::new(),
+            };
+            walk.message(m, &r.channel, &thread_ts, &context);
         }
     }
     thread.last_activity = walk.last_activity;
@@ -986,8 +1056,9 @@ pub fn title_of(thread: &Thread) -> String {
             .join(", ")
     };
     match thread.kind.as_str() {
-        "dm" | "group" if !thread.members.is_empty() => format!("DM: {}", names(&thread.members)),
-        "dm" | "group" => "Direct message".into(),
+        // A DM is named after its other members; unknown members: no title
+        // yet (filled in once they are known).
+        "dm" | "group" => names(&thread.members),
         "channel" | "private" if !thread.channel_name.is_empty() => {
             format!("#{}", thread.channel_name)
         }
@@ -1000,6 +1071,20 @@ pub fn title_of(thread: &Thread) -> String {
             }
         }
     }
+}
+
+/// Titles that earlier versions generated for DMs; they are replaced by the
+/// members' names (titles entered by the user are never replaced).
+pub fn replaceable_titles(thread: &Thread) -> Vec<String> {
+    if !matches!(thread.kind.as_str(), "dm" | "group") {
+        return Vec::new();
+    }
+    let mut titles = vec!["Direct message".to_string()];
+    let names = title_of(thread);
+    if !names.is_empty() {
+        titles.push(format!("DM: {names}"));
+    }
+    titles
 }
 
 /// The authors of a link without any: the members of a DM, else the thread
@@ -1176,7 +1261,16 @@ mod tests {
             members: vec![user("Jane"), user("Bob")],
             ..Default::default()
         };
-        assert_eq!(title_of(&group), "DM: Jane, Bob");
+        assert_eq!(title_of(&group), "Jane, Bob");
+        assert_eq!(
+            replaceable_titles(&group),
+            vec!["Direct message", "DM: Jane, Bob"]
+        );
+        let unknown = Thread {
+            kind: "dm".into(),
+            ..Default::default()
+        };
+        assert_eq!(title_of(&unknown), "");
         assert_eq!(authors_of(&group), vec!["Jane", "Bob"]);
         let channel = Thread {
             kind: "private".into(),

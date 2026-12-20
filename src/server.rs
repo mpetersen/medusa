@@ -406,6 +406,7 @@ fn link_meta(config: &Config, caches: &Caches<'_>, url: &str, kind: &str) -> Opt
             Some(LinkMeta {
                 title: slack::title_of(thread),
                 authors: slack::authors_of(thread),
+                replaceable_titles: slack::replaceable_titles(thread),
             })
         }
         "jira" if jira::is_configured_host(&config.jira, url) => {
@@ -418,6 +419,7 @@ fn link_meta(config: &Config, caches: &Caches<'_>, url: &str, kind: &str) -> Opt
                     .map(|r| r.name.clone())
                     .filter(|n| !n.is_empty())
                     .collect(),
+                ..Default::default()
             })
         }
         "wiki" if wiki::is_configured_host(&config.wiki, url) => {
@@ -430,6 +432,7 @@ fn link_meta(config: &Config, caches: &Caches<'_>, url: &str, kind: &str) -> Opt
                     .map(|a| a.name.clone())
                     .filter(|n| !n.is_empty())
                     .collect(),
+                ..Default::default()
             })
         }
         _ => None,

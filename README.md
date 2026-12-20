@@ -484,8 +484,9 @@ Supported links:
 
 For these links:
 
-- An empty title is filled in: `#channel`, `DM: Jane Doe, Bob Builder`, or for
-  threads `#channel: start of the first message`. Empty authors: the members
+- An empty title is filled in: `#channel`, for DMs the names of the other
+  members (`Jane Doe, Bob Builder`), or for threads `#channel: start of the
+  first message`. Empty authors: the members
   of a DM, the person who started a thread, or the channel's creator. Values
   you entered are never overwritten.
 - Shown at the link: the kind of conversation, replies (threads), and the
@@ -498,7 +499,8 @@ For these links:
   message)`, with the first message of the thread as a note (in the file).
   Threads: all messages are checked. Conversations: new messages since the
   last check, including replies in threads with new activity; the first
-  check looks back 7 days.
+  check looks back 7 days. Your todo reactions are found on messages of any
+  age (via the list of your reactions).
 - Each such todo carries the message id (`slack: 1700000123.000200`). A
   message becomes a todo only once, even if you delete the todo; handled
   messages are remembered in `~/.medusa/slack.json`.
@@ -509,9 +511,11 @@ Planned: summaries and quick links with AI (see [AI Agents](#ai-agents)).
 
 **Authentication:** Slack **user tokens** (`xoxp-…`) with read-only scopes:
 `channels:history`, `groups:history`, `im:history`, `mpim:history`,
-`users:read`; optionally `users:read.email` (emails for people autocomplete)
-and `channels:read`, `groups:read`, `im:read`, `mpim:read` (channel names,
-DM members).
+`users:read`, `reactions:read` (your todo reactions, also on older
+messages); optionally `users:read.email` (emails for people autocomplete) and
+`channels:read`, `groups:read`, `im:read`, `mpim:read` (channel names and
+group DM members; without them, a group DM cannot be told apart from a
+private channel).
 
 You can **reuse an existing token**, e.g. one you already created for a Slack
 MCP server, as long as it is a user token with these scopes. Bot tokens

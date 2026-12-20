@@ -789,6 +789,9 @@ fn is_empty_tree(dir: &Path) -> Result<bool> {
 pub struct LinkMeta {
     pub title: String,
     pub authors: Vec<String>,
+    /// Titles that were generated earlier and may be replaced by `title`
+    /// (e.g. "Direct message" for a Slack DM whose members were unknown).
+    pub replaceable_titles: Vec<String>,
 }
 
 /// Looks up fetched metadata by link URL and kind.
@@ -797,7 +800,11 @@ pub type LinkLookup<'a> = dyn Fn(&str, &str) -> Option<LinkMeta> + 'a;
 /// Fills an empty title / empty authors; returns true if anything changed.
 fn fill(title: &mut String, authors: &mut Vec<String>, meta: &LinkMeta) -> bool {
     let mut changed = false;
-    if title.trim().is_empty() && !meta.title.trim().is_empty() {
+    let generated = meta.replaceable_titles.iter().any(|t| t == title.trim());
+    if (title.trim().is_empty() || generated)
+        && !meta.title.trim().is_empty()
+        && title.trim() != meta.title.trim()
+    {
         *title = meta.title.trim().to_string();
         changed = true;
     }
@@ -1449,6 +1456,7 @@ mod tests {
             (kind == "jira").then(|| LinkMeta {
                 title: format!("Fetched {}", &url[url.len() - 3..]),
                 authors: vec!["Rita".into()],
+                ..Default::default()
             })
         };
         assert!(s.fill_link_metadata("X", &lookup).unwrap());

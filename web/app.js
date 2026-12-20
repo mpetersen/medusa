@@ -1397,6 +1397,15 @@ async function viewProject(id) {
         thread: t.channel_name ? `Thread in #${t.channel_name}` : "Thread",
       }[t.kind];
       if (where) parts.push(h("span", { class: "jira-meta", title: t.workspace || "" }, where));
+      if (t.kind === "unknown") {
+        parts.push(
+          h(
+            "span",
+            { class: "jira-meta", title: "Add the scopes channels:read, groups:read and mpim:read to the Slack token to see the channel name or the members of a group DM." },
+            "Conversation (name not readable: token lacks channels:read/groups:read/mpim:read)",
+          ),
+        );
+      }
       if (t.kind === "thread") parts.push(h("span", { class: "jira-meta" }, `${t.reply_count} repl${t.reply_count === 1 ? "y" : "ies"}`));
       if (t.last_activity) {
         parts.push(
@@ -2379,7 +2388,7 @@ async function viewSettings() {
           h(
             "small",
             {},
-            "One user token (xoxp-…) per workspace; a token of an Enterprise Grid organization covers its workspaces. Needed scopes: channels:history, groups:history, im:history, mpim:history, users:read; optional: users:read.email, channels:read, groups:read, im:read, mpim:read (emails, channel names, DM members). Bot tokens do not work. Stored in ~/.medusa/secrets/slack_tokens.",
+            "One user token (xoxp-…) per workspace; a token of an Enterprise Grid organization covers its workspaces. Needed scopes: channels:history, groups:history, im:history, mpim:history, users:read, reactions:read; optional: users:read.email, channels:read, groups:read, im:read, mpim:read (emails, channel names, DM members). Bot tokens do not work. Stored in ~/.medusa/secrets/slack_tokens.",
           ),
         ),
       ),
