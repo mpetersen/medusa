@@ -59,6 +59,9 @@ pub struct Project {
     pub links: Vec<LinkDto>,
     pub dates: Vec<DateDto>,
     pub description: String,
+    /// Server time (unix milliseconds) the project was read; sent back on saves
+    /// (see `ProjectInput::loaded_at`).
+    pub loaded_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +91,9 @@ pub struct LinkDto {
     pub kind: String,
     #[serde(default)]
     pub authors: Vec<String>,
+    /// Monitored (Slack threads: todos from mentions and reactions).
+    #[serde(default)]
+    pub monitor: bool,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -98,6 +104,9 @@ pub struct LinkDto {
     /// Cached wiki page data (output only; filled in by the server).
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub wiki: Option<crate::wiki::Page>,
+    /// Cached Slack thread data (output only; filled in by the server).
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub slack: Option<crate::slack::Thread>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -114,6 +123,9 @@ pub struct TodoDto {
     /// `YYYY-MM-DD` when done (set to today if empty), else empty.
     #[serde(default)]
     pub completed: String,
+    /// The Slack message (ts) the todo was created from, if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slack: String,
 }
 
 /// Fields editable through the web UI. Everything else in `project.md` is kept.
@@ -136,6 +148,10 @@ pub struct ProjectInput {
     pub dates: Vec<DateDto>,
     #[serde(default)]
     pub description: String,
+    /// `Project::loaded_at` of the data the UI edited. Todos added by Medusa
+    /// after that time (e.g. from Slack) are kept even if missing here.
+    #[serde(default)]
+    pub loaded_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -317,10 +333,12 @@ impl Store {
                     title: l.title,
                     url: l.url,
                     authors: l.authors,
+                    monitor: l.monitor,
                     description: l.description,
                     todos: l.todos.into_iter().map(todo_dto).collect(),
                     jira: None,
                     wiki: None,
+                    slack: None,
                 })
                 .collect(),
             todos: doc.todos.into_iter().map(todo_dto).collect(),
@@ -333,6 +351,8 @@ impl Store {
                 })
                 .collect(),
             description: doc.description,
+            // Set by the server when the project is sent to the UI.
+            loaded_at: 0,
         }
     }
 
@@ -439,6 +459,39 @@ impl Store {
             write_atomic(&file, doc.render()?.as_bytes())?;
         }
         Ok(changed)
+    }
+
+    /// Appends todos (e.g. from Slack) to the link with `url`, skipping those
+    /// whose Slack id is already there. Returns how many were added.
+    pub fn add_link_todos(&self, id: &str, url: &str, todos: &[Todo]) -> Result<usize> {
+        validate_rel(id, "project id")?;
+        let file = self.dir_of(id).join(PROJECT_FILE);
+        let mut doc = ProjectDoc::parse(
+            &std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?,
+        )?;
+        let Some(link) = doc.links.iter_mut().find(|l| l.url == url) else {
+            return Ok(0);
+        };
+        let slack_id = |t: &Todo| {
+            t.extra
+                .iter()
+                .find(|(k, _)| k == "slack")
+                .map(|(_, v)| v.clone())
+        };
+        let mut added = 0;
+        for todo in todos {
+            let id = slack_id(todo);
+            if id.is_some() && link.todos.iter().any(|t| slack_id(t) == id) {
+                continue;
+            }
+            link.todos.push(todo.clone());
+            added += 1;
+        }
+        if added > 0 {
+            write_atomic(&file, doc.render()?.as_bytes())?;
+        }
+        Ok(added)
     }
 
     /// Creates an (empty) group folder.
@@ -670,6 +723,7 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
                 url: l.url.clone(),
                 kind: l.kind.clone(),
                 authors: l.authors.clone(),
+                monitor: l.monitor,
                 description: l.description.clone(),
                 todos: merge_todos(
                     &l.todos,
@@ -802,12 +856,19 @@ fn clean_todos(todos: &mut Vec<TodoDto>) -> Result<()> {
 }
 
 fn todo_dto(t: Todo) -> TodoDto {
+    let slack = t
+        .extra
+        .iter()
+        .find(|(k, _)| k == "slack")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
     TodoDto {
         text: t.text,
         done: t.done,
         due: t.due,
         created: t.created,
         completed: t.completed,
+        slack,
     }
 }
 
@@ -823,7 +884,19 @@ fn merge_todos(new: &[TodoDto], old: &[Todo]) -> Vec<Todo> {
                 due: t.due.clone(),
                 created: t.created.clone(),
                 completed: t.completed.clone(),
-                extra: previous.map(|o| o.extra.clone()).unwrap_or_default(),
+                extra: {
+                    // The Slack id is part of the DTO; other attributes are kept.
+                    let mut extra: Vec<(String, String)> = previous
+                        .map(|o| o.extra.clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(k, _)| k != "slack")
+                        .collect();
+                    if !t.slack.is_empty() {
+                        extra.push(("slack".into(), t.slack.clone()));
+                    }
+                    extra
+                },
                 notes: previous.map(|o| o.notes.clone()).unwrap_or_default(),
             }
         })

@@ -867,18 +867,28 @@ async function viewProject(id) {
       status: p.status,
       tags: p.tags,
       description: p.description,
-      todos: p.todos.map(({ text, done, due, created, completed }) => ({ text, done, due, created, completed })),
-      links: p.links.map(({ title, url, kind, authors, description, todos }) => ({
+      todos: p.todos.map(({ text, done, due, created, completed, slack }) => ({ text, done, due, created, completed, slack })),
+      links: p.links.map(({ title, url, kind, authors, monitor, description, todos }) => ({
         title,
         url,
         kind,
         authors: authors || [],
+        monitor: !!monitor,
         description,
-        todos: todos.map(({ text, done, due, created, completed }) => ({ text, done, due, created, completed })),
+        todos: todos.map(({ text, done, due, created, completed, slack }) => ({ text, done, due, created, completed, slack })),
       })),
       people: p.people.map(({ name, email, role }) => ({ name, email, role })),
       dates: p.dates.map(({ label, date }) => ({ label, date })),
+      // Lets the server keep todos it added (Slack) after this data was loaded.
+      loaded_at: p.loaded_at || 0,
     };
+  }
+
+  /** Reloads the project from the server (e.g. after Slack added todos). */
+  async function reloadProject() {
+    await chain;
+    pending = await api("GET", `/api/project?id=${enc(currentId)}`);
+    settle();
   }
 
   function save() {
@@ -1374,16 +1384,40 @@ async function viewProject(id) {
     return parts;
   }
 
-  /** The info line of a link: JIRA data, authors, fetch errors and age. */
+  /** Channel, replies and monitoring state of a Slack thread link. */
+  function slackInfo(l) {
+    const t = l.slack;
+    const parts = [];
+    if (t?.channel_name) parts.push(h("span", { class: "jira-meta" }, `#${t.channel_name}`));
+    if (t && (t.reply_count || t.last_activity)) {
+      parts.push(
+        h(
+          "span",
+          { class: "jira-meta", title: t.last_activity ? `Last message ${new Date(t.last_activity * 1000).toLocaleString()}` : "" },
+          `${t.reply_count} repl${t.reply_count === 1 ? "y" : "ies"}`,
+          t.last_activity ? ` · last ${relativeTime(t.last_activity)}` : "",
+        ),
+      );
+    }
+    if (l.monitor) {
+      parts.push(
+        h("span", { class: "monitor-badge", title: "Monitored: @-mentions of you and your todo reactions become todos" }, "👁 monitored"),
+      );
+    }
+    return parts;
+  }
+
+  /** The info line of a link: JIRA/Slack data, authors, fetch errors and age. */
   function linkInfo(l) {
-    const fetched = l.jira || l.wiki;
+    const fetched = l.jira || l.wiki || l.slack;
     const authors = l.authors?.length ? l.authors : (l.wiki?.authors || []).map((a) => a.name).filter(Boolean);
     const parts = [
       ...(l.kind === "jira" ? jiraInfo(l) : []),
+      ...(l.kind === "slack" ? slackInfo(l) : []),
       ...authors.map((a) => personChip(a, { title: `Author: ${a}` })),
     ];
     if (fetched?.error) parts.push(h("span", { class: "link-error", title: fetched.error }, `⚠ ${fetched.error}`));
-    if (fetched?.fetched_at && (l.kind === "jira" || fetched.error)) {
+    if (fetched?.fetched_at && (l.kind === "jira" || (l.kind === "slack" && l.monitor) || fetched.error)) {
       parts.push(h("span", { class: "link-fetched", title: new Date(fetched.fetched_at * 1000).toLocaleString() }, `updated ${relativeTime(fetched.fetched_at)}`));
     }
     return parts.length ? h("div", { class: "link-info" }, parts) : null;
@@ -1392,6 +1426,7 @@ async function viewProject(id) {
   const sameHost = (url, base) => !!base && hostOf(url).toLowerCase() === hostOf(base).toLowerCase();
   const isOnJira = (l) => l.kind === "jira" && !!jiraKey(l.url) && sameHost(l.url, st.jira?.base_url);
   const isOnWiki = (l) => l.kind === "wiki" && sameHost(l.url, st.wiki?.base_url);
+  const isSlackThread = (l) => l.kind === "slack" && /\/archives\/[^/]+\/p\d+|\/thread\/[^/]+-\d/.test(l.url);
 
   /**
    * Fetches a link's data now (JIRA issue or wiki page). The server fills an
@@ -1401,16 +1436,22 @@ async function viewProject(id) {
     const r = await api("POST", "/api/links/refresh", { url: l.url, kind: l.kind, id: currentId });
     if (r.jira) l.jira = r.jira;
     if (r.wiki) l.wiki = r.wiki;
+    if (r.slack) l.slack = r.slack;
     if (!l.title && r.title) l.title = r.title;
     if (!l.authors?.length && r.authors?.length) l.authors = r.authors;
-    return r.jira || r.wiki;
+    // Slack todos were written to the project file: load them.
+    if (r.todos_added) {
+      toast(`${r.todos_added} new todo${r.todos_added === 1 ? "" : "s"} from Slack`);
+      reloadProject().catch(() => {});
+    }
+    return r.jira || r.wiki || r.slack;
   }
 
   async function refreshLinkButton(l, li, button) {
     button?.classList.add("spinning");
     try {
       const data = await refreshLink(l);
-      if (data?.error) toast(`${l.kind === "jira" ? "JIRA" : "Wiki"}: ${data.error}`, "error");
+      if (data?.error) toast(`${{ jira: "JIRA", wiki: "Wiki", slack: "Slack" }[l.kind] || "Link"}: ${data.error}`, "error");
     } catch (e) {
       toast(e.message, "error");
     } finally {
@@ -1426,7 +1467,8 @@ async function viewProject(id) {
       cls: "links",
       empty: "No links yet.",
       add: "+ Add link",
-      blank: () => ({ title: "", url: "", kind: "", authors: [], description: "", todos: [] }),
+      // New Slack threads are monitored unless switched off.
+      blank: () => ({ title: "", url: "", kind: "", authors: [], monitor: true, description: "", todos: [] }),
       groups: { of: (l) => l.kind || "other", label: (k) => LINK_KIND_LABELS[k] || k, order: LINK_KINDS },
       view: (l) => [
         h("span", { class: "item-icon", title: l.kind || "link" }, KIND_ICONS[l.kind] || "🔗"),
@@ -1441,13 +1483,13 @@ async function viewProject(id) {
         todoList(l),
       ],
       actions: (l, row) =>
-        (l.kind === "jira" && jiraKey(l.url)) || l.kind === "wiki"
+        (l.kind === "jira" && jiraKey(l.url)) || l.kind === "wiki" || isSlackThread(l)
           ? h(
               "button",
               {
                 type: "button",
                 class: "icon-button edit refresh",
-                title: l.kind === "jira" ? "Refresh from JIRA" : "Refresh from the wiki",
+                title: { jira: "Refresh from JIRA", wiki: "Refresh from the wiki", slack: "Refresh from Slack (and check for new todos)" }[l.kind],
                 "aria-label": "Refresh",
                 onmousedown: (e) => e.preventDefault(),
                 onclick: (e) => refreshLinkButton(l, row(), e.currentTarget),
@@ -1469,6 +1511,18 @@ async function viewProject(id) {
           h("option", { value: "" }, "auto-detect"),
           LINK_KINDS.map((k) => h("option", { value: k, selected: d.kind === k }, `${KIND_ICONS[k]} ${k}`)),
         );
+        const monitor = h("input", { type: "checkbox", checked: !!d.monitor });
+        const monitorField = h(
+          "label",
+          { class: "checkbox monitor-field" },
+          monitor,
+          h("span", {}, " Monitor this Slack thread: @-mentions of you and your todo reactions become todos"),
+        );
+        const isSlack = () => kind.value === "slack" || (!kind.value && /(^|\.)slack\.com$/i.test(hostOf(url.value.trim())));
+        const syncMonitor = () => monitorField.classList.toggle("hidden", !isSlack());
+        url.addEventListener("input", syncMonitor);
+        kind.addEventListener("change", syncMonitor);
+        syncMonitor();
         const description = autosize(h("textarea", { rows: 5, class: "link-description-input", placeholder: `Optional, Markdown. ${hintKeys}+Enter saves.` }));
         description.value = d.description || "";
         return {
@@ -1476,6 +1530,7 @@ async function viewProject(id) {
             field("URL", url),
             h("div", { class: "field-row" }, field("Title", title), field("Kind", kind)),
             field("Authors", authors),
+            monitorField,
             field("Description", description),
           ],
           read: () => {
@@ -1487,10 +1542,12 @@ async function viewProject(id) {
               kind: kind.value,
               // Keep the array if unchanged, so the editor does not see a change.
               authors: names.join("\n") === (d.authors || []).join("\n") ? d.authors || [] : names,
+              monitor: isSlack() && monitor.checked,
               description: description.value.trim(),
               todos: d.todos || [],
               jira: sameUrl ? d.jira : undefined,
               wiki: sameUrl ? d.wiki : undefined,
+              slack: sameUrl ? d.slack : undefined,
             };
           },
         };
@@ -1605,6 +1662,7 @@ async function viewProject(id) {
             render();
           },
         }),
+        t.slack ? h("span", { class: "todo-source", title: "From Slack" }, "💬") : null,
         h("span", { class: "todo-text" }, inline(t.text)),
         h(
           "span",
@@ -1920,7 +1978,8 @@ async function viewProject(id) {
       (l) =>
         !fetchAttempted.has(l.url) &&
         ((st.jira?.ready && isOnJira(l) && !l.jira) ||
-          (st.wiki?.ready && isOnWiki(l) && !l.wiki && (!l.title || !l.authors?.length))),
+          (st.wiki?.ready && isOnWiki(l) && !l.wiki && (!l.title || !l.authors?.length)) ||
+          (st.slack?.ready && isSlackThread(l) && !l.slack && (l.monitor || !l.title || !l.authors?.length))),
     );
     if (!todo.length) return;
     todo.forEach((l) => fetchAttempted.add(l.url));
@@ -1993,6 +2052,18 @@ async function viewSettings() {
   const syncWikiTokenSource = () => wikiTokenField.classList.toggle("hidden", !!wikiTokenEnv.value.trim());
   wikiTokenEnv.addEventListener("input", syncWikiTokenSource);
 
+  const slackToken = h("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: st.slack.token_stored ? "•••••••• stored — type to replace" : "xoxp-… (user token)",
+  });
+  const slackTokenEnv = h("input", { type: "text", value: config.slack.token_env, placeholder: "Optional, e.g. MEDUSA_SLACK_TOKEN" });
+  const slackTokenField = h("label", {});
+  const syncSlackTokenSource = () => slackTokenField.classList.toggle("hidden", !!slackTokenEnv.value.trim());
+  slackTokenEnv.addEventListener("input", syncSlackTokenSource);
+  const slackMinutes = h("input", { type: "number", min: 15, value: config.slack.poll_minutes });
+  const slackReactions = h("input", { type: "text", value: (config.slack.todo_reactions || []).join(", "), placeholder: "eyes" });
+
   const lines = (el) => el.value.split("\n").map((s) => s.trim()).filter(Boolean);
 
   /** Saves the form; returns false on errors (already reported). */
@@ -2013,6 +2084,12 @@ async function viewSettings() {
       refresh_minutes: Number(jiraMinutes.value) || 60,
       people_fields: lines(jiraPeopleFields),
     };
+    next.slack = {
+      ...next.slack,
+      token_env: slackTokenEnv.value.trim(),
+      poll_minutes: Number(slackMinutes.value) || 240,
+      todo_reactions: slackReactions.value.split(",").map((r) => r.trim().replace(/^:|:$/g, "")).filter(Boolean),
+    };
     next.wiki = {
       ...next.wiki,
       base_url: wikiUrl.value.trim().replace(/\/+$/, ""),
@@ -2020,6 +2097,10 @@ async function viewSettings() {
       token_env: wikiTokenEnv.value.trim(),
     };
     try {
+      if (slackToken.value.trim() && !slackTokenEnv.value.trim()) {
+        await api("PUT", "/api/secrets/slack_token", { value: slackToken.value.trim() });
+        slackToken.value = "";
+      }
       if (wikiToken.value.trim() && !wikiTokenEnv.value.trim()) {
         await api("PUT", "/api/secrets/wiki_token", { value: wikiToken.value.trim() });
         wikiToken.value = "";
@@ -2092,6 +2173,43 @@ async function viewSettings() {
       toast(err.message, "error");
     } finally {
       button.disabled = false;
+    }
+  }
+
+  /** Tests the Slack token in the form (nothing is saved). */
+  async function testSlack(e) {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      const me = await api("POST", "/api/slack/test", { token_env: slackTokenEnv.value.trim(), token: slackToken.value.trim() });
+      const missing = me.missing_scopes || [];
+      const optional = me.missing_optional_scopes || [];
+      toast(
+        [
+          `Connected to Slack (${me.team || me.url}) as ${me.user || me.user_id}.`,
+          missing.length ? `Missing scopes: ${missing.join(", ")} — threads in those conversations cannot be read.` : "",
+          optional.length ? `Optional scopes not granted: ${optional.join(", ")} (emails, channel names).` : "",
+          "Save the settings to use it.",
+        ]
+          .filter(Boolean)
+          .join(" "),
+        missing.length ? "error" : "info",
+      );
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function removeSlackToken() {
+    if (!confirm("Remove the stored Slack token?")) return;
+    try {
+      await api("PUT", "/api/secrets/slack_token", { value: "" });
+      toast("Slack token removed");
+      route();
+    } catch (err) {
+      toast(err.message, "error");
     }
   }
 
@@ -2211,6 +2329,32 @@ async function viewSettings() {
     h(
       "section",
       { class: "panel" },
+      h("h2", { class: "panel-title" }, "Slack"),
+      h(
+        "p",
+        { class: "muted small" },
+        "For Slack thread links, Medusa shows the channel, author and replies. Monitored threads are checked regularly: messages that @-mention you, or that you react to with one of the reactions below, become todos.",
+      ),
+      st.slack.problem ? h("p", { class: "notice warn small" }, `Slack is not working yet: ${st.slack.problem}.`) : null,
+      (slackTokenField.replaceChildren(
+        "User token",
+        slackToken,
+        h(
+          "small",
+          {},
+          "A user token (xoxp-…) with the scopes channels:history, groups:history, im:history, mpim:history, users:read (and users:read.email, channels:read, groups:read for emails and channel names). Bot tokens do not work. Stored in ~/.medusa/secrets/slack_token. ",
+          st.slack.token_stored ? h("button", { type: "button", class: "link-button danger inline", onclick: removeSlackToken }, "Remove token") : null,
+        ),
+      ),
+      slackTokenField),
+      h("label", {}, "Token from environment variable", slackTokenEnv, h("small", {}, "Optional. If set, the token is read only from this variable (define it in ~/.medusa/medusa.env).")),
+      h("label", {}, "Check monitored threads every (minutes)", slackMinutes),
+      h("label", {}, "Todo reactions", slackReactions, h("small", {}, "Comma-separated reaction names without colons, e.g. eyes. Messages you react to with one of these become todos.")),
+      h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testSlack }, "Test connection")),
+    ),
+    h(
+      "section",
+      { class: "panel" },
       h("h2", { class: "panel-title" }, "Server"),
       h("label", {}, "Port", port),
       h(
@@ -2225,6 +2369,7 @@ async function viewSettings() {
 
   syncTokenSource();
   syncWikiTokenSource();
+  syncSlackTokenSource();
   setView(
     "settings",
     h(

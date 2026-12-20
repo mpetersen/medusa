@@ -293,6 +293,7 @@ pub fn people_of(issue: &Issue, today: &str) -> Vec<people::Person> {
             name: u.name.clone(),
             email: u.email.clone(),
             jira_id: u.id.clone(),
+            slack_id: String::new(),
             sources: vec!["jira".into()],
             last_seen: today.to_string(),
         })

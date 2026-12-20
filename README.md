@@ -12,7 +12,8 @@ with any editor.
 > Implemented so far (roadmap step 1): projects stored as Markdown, groups,
 > tags, links, people with roles, project dates, archiving, the web UI, settings, and
 > install / start / stop / uninstall with auto-launch; todos for projects and
-> links; JIRA issue data for links and people autocomplete. Everything else is
+> links; JIRA, wiki and Slack data for links (Slack: todos from monitored
+> threads) and people autocomplete. Everything else is
 > planned; see the [Roadmap](#roadmap).
 
 ---
@@ -453,30 +454,48 @@ added to the people directory. Fetched data is cached in
 
 ### People Autocomplete
 
-`~/.medusa/people.json` collects people (name, email, JIRA/wiki id, where
-they were seen) from JIRA issues, wiki page authors, and the people added to
-projects. When adding
+`~/.medusa/people.json` collects people (name, email, JIRA/wiki/Slack id,
+where they were seen) from JIRA issues, wiki page authors, Slack threads, and
+the people added to projects. When adding
 a person to a project, typing a name or email suggests matching people;
 picking one fills in name and email. The directory lives in the Medusa home,
-not in the projects folder. Slack users will be added later.
+not in the projects folder.
 
 ### Slack
 
-- Slack thread links can be **monitored** (at least once per day, interval
-  configurable).
-- Medusa creates **todos** from:
-  - `@`-mentions of you in the thread,
-  - configurable **reactions** you add to a message (e.g. 👀 `:eyes:` → add to
-    todo list).
-- Without AI, a todo contains the text of the triggering message plus the top
-  (parent) message of the thread, and a link back to the thread.
-- With AI, threads in which you are mentioned are **summarized**, and links
-  mentioned in the thread are extracted as quick links.
-- Also a source for **people autocomplete** (workspace user list).
+Set up in **Settings → Slack** with a user token (see below), stored in
+`~/.medusa/secrets/slack_token` or read from an environment variable.
+**Test connection** shows who the token belongs to and which scopes are
+missing.
+
+For Slack thread links (`https://acme.slack.com/archives/C…/p…`, also links to
+a reply with `?thread_ts=…`, and `app.slack.com/client/…/thread/…`):
+
+- An empty title becomes `#channel: start of the first message`, an empty
+  author the person who started the thread (saved in `project.md`, never
+  overwriting your values).
+- Shown at the link: channel, number of replies, time of the last message.
+- **Monitoring** (checkbox in the link form, stored as `- monitor: true`; on
+  by default for new Slack links): monitored threads are checked every
+  polling interval (default 4 hours, configurable) and with the link's **↻**
+  button. Messages that **@-mention you** or that **you react to** with one of
+  the configured reactions (default 👀 `eyes`) become **todos of the link**:
+  `Author: message [↗](link to the message)`, with the thread's first
+  message as a note below it (in the file). On the first check, existing
+  mentions and reactions in the thread become todos as well.
+- Each such todo carries the message id (`slack: 1700000123.000200`). A
+  message becomes a todo only once, even if you delete the todo; the handled
+  messages are remembered in `~/.medusa/slack.json`.
+- Thread authors, posters, and mentioned people are added to the people
+  directory (with email if the token has `users:read.email`).
+- Only links of the token's workspace are fetched.
+
+Planned: summaries and quick links with AI (see [AI Agents](#ai-agents)).
 
 **Authentication:** a Slack **user token** (`xoxp-…`) with read-only scopes:
 `channels:history`, `groups:history`, `im:history`, `mpim:history`,
-`reactions:read`, `search:read`, `users:read`, `users:read.email`.
+`users:read`; optionally `users:read.email` (emails for people autocomplete)
+and `channels:read`, `groups:read` (channel names in titles).
 
 You can **reuse an existing token**, e.g. one you already created for a Slack
 MCP server, as long as it is a user token with these scopes. On setup, Medusa
@@ -523,7 +542,7 @@ send invitations, and Outlook on the web/new Outlook fetch subscriptions from
 Microsoft's servers, which cannot reach `localhost` — so this feed only works
 with clients that fetch locally.
 
-**People autocomplete:** people come from **JIRA** (and later Slack) users
+**People autocomplete:** people come from **JIRA**, wiki and **Slack** users
 and from your projects (name, email, IDs), see
 [People Autocomplete](#people-autocomplete). No directory/Graph access is
 needed.
@@ -659,8 +678,8 @@ refresh_interval = "1h"
 token_env = "MEDUSA_JIRA_TOKEN"   # optional; otherwise ~/.medusa/secrets/jira
 
 [slack]
-workspace = "example"
-poll_interval = "4h"
+token_env = ""            # optional; otherwise ~/.medusa/secrets/slack_token
+poll_minutes = 240
 todo_reactions = ["eyes"]
 
 [calendar]

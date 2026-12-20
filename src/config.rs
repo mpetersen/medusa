@@ -19,6 +19,30 @@ pub struct Config {
     pub dates: DatesConfig,
     pub jira: JiraConfig,
     pub wiki: WikiConfig,
+    pub slack: SlackConfig,
+}
+
+/// Slack integration. The (user) token is read from `token_env` if set, else
+/// from `~/.medusa/secrets/slack_token`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlackConfig {
+    pub token_env: String,
+    /// How often monitored threads are checked.
+    pub poll_minutes: u32,
+    /// Reactions (names without colons) that turn a message into a todo when
+    /// you add them, e.g. `eyes`.
+    pub todo_reactions: Vec<String>,
+}
+
+impl Default for SlackConfig {
+    fn default() -> Self {
+        Self {
+            token_env: String::new(),
+            poll_minutes: 240,
+            todo_reactions: vec!["eyes".into()],
+        }
+    }
 }
 
 /// Wiki (Confluence) integration. The token is read from `token_env` if set,
@@ -109,6 +133,7 @@ impl Default for Config {
             dates: DatesConfig::default(),
             jira: JiraConfig::default(),
             wiki: WikiConfig::default(),
+            slack: SlackConfig::default(),
         }
     }
 }
@@ -192,6 +217,9 @@ impl Config {
         let wiki = self.wiki.base_url.trim();
         if !wiki.is_empty() && !(wiki.starts_with("https://") || wiki.starts_with("http://")) {
             bail!("the wiki URL must start with https://");
+        }
+        if self.slack.poll_minutes < 15 {
+            bail!("the Slack polling interval must be at least 15 minutes");
         }
         if self.jira.refresh_minutes < 5 {
             bail!("JIRA refresh interval must be at least 5 minutes");

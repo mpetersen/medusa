@@ -88,6 +88,12 @@ impl MedusaHome {
         self.index_dir().join("wiki.json")
     }
 
+    /// Slack thread data and the messages already turned into todos. Not in
+    /// `index/`: deleting it would bring back todos you deleted.
+    pub fn slack_state_file(&self) -> PathBuf {
+        self.root.join("slack.json")
+    }
+
     /// People directory used for autocomplete.
     pub fn people_file(&self) -> PathBuf {
         self.root.join("people.json")

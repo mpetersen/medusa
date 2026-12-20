@@ -283,7 +283,7 @@ fn error_message(body: &str) -> Vec<String> {
 }
 
 /// An HTTP agent using the system's certificate store (so company CAs work).
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     use ureq::tls::{Certificate, RootCerts, TlsConfig};
     let native = rustls_native_certs::load_native_certs();
     let certs: Vec<Certificate<'static>> = native
@@ -293,7 +293,7 @@ fn agent() -> ureq::Agent {
         .collect();
     // ring instead of rustls' default aws-lc-rs keeps the static musl release
     // builds simple. ring lacks post-quantum key exchange (hence the
-    // deprecation); classic TLS 1.3 is fine for talking to a JIRA or wiki server.
+    // deprecation); classic TLS 1.3 is fine for talking to JIRA, the wiki or Slack.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let tls = TlsConfig::builder()

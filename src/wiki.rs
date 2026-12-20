@@ -286,6 +286,7 @@ pub fn people_of(page: &Page, today: &str) -> Vec<people::Person> {
             name: u.name.clone(),
             email: u.email.clone(),
             jira_id: u.id.clone(),
+            slack_id: String::new(),
             sources: vec!["wiki".into()],
             last_seen: today.to_string(),
         })

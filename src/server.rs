@@ -1,5 +1,6 @@
 //! Embedded web server: JSON API plus the static web UI.
 
+use std::collections::BTreeMap;
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -24,6 +25,7 @@ use crate::paths::{MedusaHome, write_secret};
 use crate::people;
 use crate::project::STATUSES;
 use crate::service;
+use crate::slack;
 use crate::store::{LinkMeta, Project, ProjectInput, Store, StoreError, today};
 use crate::wiki;
 
@@ -46,6 +48,8 @@ pub struct AppState {
     jira_cache: RwLock<jira::Cache>,
     /// Cached wiki page data (persisted to `~/.medusa/index/wiki.json`).
     wiki_cache: RwLock<wiki::Cache>,
+    /// Slack thread data and handled messages (`~/.medusa/slack.json`).
+    slack_state: RwLock<slack::State>,
 }
 
 type Shared = Arc<AppState>;
@@ -55,7 +59,9 @@ pub async fn run(home: MedusaHome) -> Result<()> {
     let config = Config::load(&home)?;
     let jira_cache = jira::Cache::load(&home.jira_cache_file());
     let wiki_cache = wiki::Cache::load(&home.wiki_cache_file());
+    let slack_state = slack::State::load(&home.slack_state_file());
     let state = Arc::new(AppState {
+        slack_state: RwLock::new(slack_state),
         jira_cache: RwLock::new(jira_cache),
         wiki_cache: RwLock::new(wiki_cache),
         home,
@@ -130,6 +136,11 @@ pub fn router(state: Shared) -> Router {
         .route("/api/groups/delete", post(delete_group))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/wiki/test", post(test_wiki))
+        .route("/api/slack/test", post(test_slack))
+        .route(
+            "/api/secrets/slack_token",
+            axum::routing::put(put_slack_token),
+        )
         .route("/api/links/refresh", post(refresh_link))
         .route(
             "/api/secrets/wiki_token",
@@ -260,6 +271,15 @@ struct Status {
     statuses: &'static [&'static str],
     jira: JiraStatus,
     wiki: WikiStatus,
+    slack: SlackStatus,
+}
+
+#[derive(Serialize)]
+struct SlackStatus {
+    /// A token is stored in `~/.medusa/secrets/slack_token`.
+    token_stored: bool,
+    ready: bool,
+    problem: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -324,6 +344,16 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
                 problem: problem.filter(|_| !untouched),
             }
         },
+        slack: {
+            let problem = slack::setup_problem(&state.home, &config.slack);
+            let untouched = config.slack.token_env.trim().is_empty()
+                && !state.home.secret_file("slack_token").is_file();
+            SlackStatus {
+                token_stored: state.home.secret_file("slack_token").is_file(),
+                ready: problem.is_none(),
+                problem: problem.filter(|_| !untouched),
+            }
+        },
     })
 }
 
@@ -344,7 +374,12 @@ async fn annotate(state: &AppState, mut project: Project) -> Json<Project> {
     let config = state.config.read().await.clone();
     let jira_cache = state.jira_cache.read().await;
     let wiki_cache = state.wiki_cache.read().await;
+    let slack_state = state.slack_state.read().await;
+    project.loaded_at = now_millis();
     for link in &mut project.links {
+        if link.kind == "slack" {
+            link.slack = slack_state.threads.get(&link.url).cloned();
+        }
         // Only links on the configured servers: the JIRA cache is keyed by issue key.
         if link.kind == "jira" && jira::is_configured_host(&config.jira, &link.url) {
             link.jira =
@@ -359,14 +394,27 @@ async fn annotate(state: &AppState, mut project: Project) -> Json<Project> {
 
 /// Fetched title and authors for a link, from the caches: the JIRA summary
 /// and reporter, or the wiki page's title and authors.
-fn link_meta(
-    config: &Config,
-    jira_cache: &jira::Cache,
-    wiki_cache: &wiki::Cache,
-    url: &str,
-    kind: &str,
-) -> Option<LinkMeta> {
+struct Caches<'a> {
+    jira: &'a jira::Cache,
+    wiki: &'a wiki::Cache,
+    slack: &'a slack::State,
+}
+
+fn link_meta(config: &Config, caches: &Caches<'_>, url: &str, kind: &str) -> Option<LinkMeta> {
+    let (jira_cache, wiki_cache) = (caches.jira, caches.wiki);
     match kind {
+        "slack" => {
+            let thread = caches.slack.threads.get(url)?;
+            Some(LinkMeta {
+                title: slack::title_of(thread),
+                authors: thread
+                    .author
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .collect(),
+            })
+        }
         "jira" if jira::is_configured_host(&config.jira, url) => {
             let issue = jira_cache.issues.get(&jira::issue_key(url)?)?;
             Some(LinkMeta {
@@ -395,15 +443,26 @@ fn link_meta(
     }
 }
 
+/// Runs `f` with read access to all caches.
+async fn with_caches<R>(state: &AppState, f: impl FnOnce(&Caches<'_>) -> R) -> R {
+    let jira = state.jira_cache.read().await;
+    let wiki = state.wiki_cache.read().await;
+    let slack = state.slack_state.read().await;
+    f(&Caches {
+        jira: &jira,
+        wiki: &wiki,
+        slack: &slack,
+    })
+}
+
 /// Fills empty link titles and authors of a project from the caches (writes
 /// the file if anything changed). Callers hold the write lock.
 async fn fill_project_links(state: &AppState, store: &Store, id: &str) -> Result<bool> {
     let config = state.config.read().await.clone();
-    let jira_cache = state.jira_cache.read().await;
-    let wiki_cache = state.wiki_cache.read().await;
-    store.fill_link_metadata(id, &|url, kind| {
-        link_meta(&config, &jira_cache, &wiki_cache, url, kind)
+    with_caches(state, |caches| {
+        store.fill_link_metadata(id, &|url, kind| link_meta(&config, caches, url, kind))
     })
+    .await
 }
 
 /// The kind of a link on the configured JIRA or wiki (for "auto-detect"),
@@ -434,11 +493,42 @@ async fn fill_input(state: &AppState, input: &mut ProjectInput) {
             link.kind = kind.to_string();
         }
     }
-    let jira_cache = state.jira_cache.read().await;
-    let wiki_cache = state.wiki_cache.read().await;
-    crate::store::fill_input_links(&mut input.links, &|url, kind| {
-        link_meta(&config, &jira_cache, &wiki_cache, url, kind)
-    });
+    with_caches(state, |caches| {
+        crate::store::fill_input_links(&mut input.links, &|url, kind| {
+            link_meta(&config, caches, url, kind)
+        });
+    })
+    .await;
+}
+
+/// Todos added from Slack after the UI loaded the project are not known to
+/// the UI; they are kept instead of being dropped by its save.
+async fn keep_new_slack_todos(
+    state: &AppState,
+    store: &Store,
+    id: &str,
+    input: &mut ProjectInput,
+) -> Result<()> {
+    if input.loaded_at == 0 {
+        return Ok(());
+    }
+    let current = store.load(id)?;
+    let slack_state = state.slack_state.read().await;
+    for link in &current.links {
+        let Some(target) = input.links.iter_mut().find(|l| l.url.trim() == link.url) else {
+            continue;
+        };
+        for todo in &link.todos {
+            let added = slack_state.handled.get(&todo.slack).copied().unwrap_or(0);
+            if !todo.slack.is_empty()
+                && added > input.loaded_at
+                && !target.todos.iter().any(|t| t.slack == todo.slack)
+            {
+                target.todos.push(todo.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Adds the project's people to the people directory. Best effort: the
@@ -487,7 +577,9 @@ async fn update_project(
 ) -> ApiResult<Project> {
     fill_input(&state, &mut input).await;
     let _guard = state.write_lock.lock().await;
-    let project = store(&state).await?.update(&q.id, input)?;
+    let store = store(&state).await?;
+    keep_new_slack_todos(&state, &store, &q.id, &mut input).await?;
+    let project = store.update(&q.id, input)?;
     remember_people(&state.home, &project);
     Ok(annotate(&state, project).await)
 }
@@ -511,6 +603,15 @@ async fn unarchive_project(
 }
 
 // --- JIRA and people ----------------------------------------------------------
+
+/// Milliseconds: `loaded_at` and the time Slack todos were added are
+/// compared, and both can happen within the same second.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -593,6 +694,10 @@ struct RefreshResult {
     jira: Option<jira::Issue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wiki: Option<wiki::Page>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slack: Option<slack::Thread>,
+    /// Todos added to the project (monitored Slack threads).
+    todos_added: usize,
     /// Fetched title and authors (used for empty fields only).
     title: String,
     authors: Vec<String>,
@@ -619,6 +724,8 @@ async fn refresh_link(
     let mut result = RefreshResult {
         jira: None,
         wiki: None,
+        slack: None,
+        todos_added: 0,
         title: String::new(),
         authors: Vec::new(),
     };
@@ -653,15 +760,45 @@ async fn refresh_link(
                 .into_iter()
                 .next();
         }
+        "slack" => {
+            let client =
+                slack::Client::from_config(&state.home, &config.slack).ok_or_else(|| {
+                    let problem =
+                        slack::setup_problem(&state.home, &config.slack).unwrap_or_default();
+                    ApiError(StoreError::Conflict(format!("Slack is not set up: {problem}")).into())
+                })?;
+            let store = store(&state).await?;
+            // Todos are added if the link is monitored in this project.
+            let monitored: Vec<String> = match input.id.as_deref().filter(|id| !id.is_empty()) {
+                Some(id) => {
+                    let project = store.load(id)?;
+                    if project
+                        .links
+                        .iter()
+                        .any(|l| l.url == input.url && l.monitor)
+                    {
+                        vec![id.to_string()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                None => Vec::new(),
+            };
+            let mut targets = BTreeMap::new();
+            targets.insert(input.url.clone(), monitored);
+            let (threads, added) = refresh_threads(&state, client, &store, targets).await?;
+            result.slack = threads.into_iter().next();
+            result.todos_added = added;
+        }
         other => {
             return Err(StoreError::Invalid(format!("{other} links cannot be refreshed")).into());
         }
     }
-    if let Some(meta) = {
-        let jira_cache = state.jira_cache.read().await;
-        let wiki_cache = state.wiki_cache.read().await;
-        link_meta(&config, &jira_cache, &wiki_cache, &input.url, &input.kind)
-    } {
+    if let Some(meta) = with_caches(&state, |caches| {
+        link_meta(&config, caches, &input.url, &input.kind)
+    })
+    .await
+    {
         result.title = meta.title;
         result.authors = meta.authors;
     }
@@ -671,6 +808,108 @@ async fn refresh_link(
         fill_project_links(&state, &store, &id).await?;
     }
     Ok(Json(result))
+}
+
+/// Fetches Slack threads (blocking HTTP off the async runtime): updates the
+/// thread data and the people directory, and adds todos for new mentions and
+/// reactions to the projects in which the link is monitored. `targets` maps
+/// link URLs to those project ids. Returns the threads (in order) and the
+/// number of todos added.
+async fn refresh_threads(
+    state: &AppState,
+    client: slack::Client,
+    store: &Store,
+    targets: BTreeMap<String, Vec<String>>,
+) -> Result<(Vec<slack::Thread>, usize)> {
+    let reactions = state.config.read().await.slack.todo_reactions.clone();
+    let urls: Vec<String> = targets.keys().cloned().collect();
+    let fetched = tokio::task::spawn_blocking(move || {
+        let me = client.identity();
+        urls.into_iter()
+            .map(|url| {
+                let result = match &me {
+                    Ok(me) => slack::fetch(&client, me, &url, &reactions),
+                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                };
+                (url, result)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await?;
+
+    let now = now_secs();
+    let today = today();
+    let _guard = state.write_lock.lock().await;
+    let mut slack_state = state.slack_state.write().await;
+    let mut threads = Vec::new();
+    let mut added_total = 0;
+    let mut seen_people = Vec::new();
+    for (url, result) in fetched {
+        let thread = match result {
+            Ok(fetched) => {
+                let mut thread = fetched.thread.clone();
+                thread.fetched_at = now;
+                let projects = targets.get(&url).cloned().unwrap_or_default();
+                let new: Vec<&slack::TodoMessage> = fetched
+                    .todo_messages
+                    .iter()
+                    .filter(|m| !slack_state.handled.contains_key(&m.ts))
+                    .collect();
+                if !projects.is_empty() && !new.is_empty() {
+                    let todos: Vec<crate::todos::Todo> = new
+                        .iter()
+                        .map(|m| crate::todos::Todo {
+                            text: format!("{} [↗]({})", m.text, m.permalink),
+                            created: today.clone(),
+                            extra: vec![("slack".into(), m.ts.clone())],
+                            notes: if m.ts == thread.thread_ts || fetched.parent_text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![format!(
+                                    "> Thread: {}",
+                                    slack::shorten(&fetched.parent_text, 300)
+                                )]
+                            },
+                            ..Default::default()
+                        })
+                        .collect();
+                    for id in &projects {
+                        match store.add_link_todos(id, &url, &todos) {
+                            Ok(n) => added_total += n,
+                            Err(e) => eprintln!("warning: adding Slack todos to {id}: {e:#}"),
+                        }
+                    }
+                    let added_at = now_millis();
+                    for m in new {
+                        slack_state.handled.insert(m.ts.clone(), added_at);
+                    }
+                }
+                seen_people.extend(fetched.people);
+                thread
+            }
+            Err(e) => {
+                let mut thread = slack_state.threads.get(&url).cloned().unwrap_or_default();
+                thread.fetched_at = now;
+                thread.error = format!("{e:#}");
+                thread
+            }
+        };
+        slack_state.threads.insert(url, thread.clone());
+        threads.push(thread);
+    }
+    slack_state.save(&state.home.slack_state_file())?;
+    drop(slack_state);
+
+    let path = state.home.people_file();
+    let mut dir = people::Directory::load(&path)?;
+    let mut changed = false;
+    for person in slack::people_of(&seen_people, &today) {
+        changed |= dir.upsert(person);
+    }
+    if changed {
+        dir.save(&path)?;
+    }
+    Ok((threads, added_total))
 }
 
 /// Fetches wiki pages (blocking HTTP off the async runtime) and stores the
@@ -839,6 +1078,50 @@ async fn test_wiki(
     Ok(Json(user))
 }
 
+/// Stores (or, if empty, removes) the Slack token in `~/.medusa/secrets`.
+async fn put_slack_token(
+    State(state): State<Shared>,
+    Json(input): Json<SecretInput>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.write_lock.lock().await;
+    write_secret(&state.home.secret_file("slack_token"), input.value.trim())?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Slack settings as currently entered in the settings form (not saved).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SlackTestInput {
+    token_env: String,
+    /// A token typed into the form; empty means "the configured one".
+    token: String,
+}
+
+/// Connection test: who the token belongs to, and missing scopes.
+async fn test_slack(
+    State(state): State<Shared>,
+    Json(input): Json<SlackTestInput>,
+) -> ApiResult<slack::Identity> {
+    let config = crate::config::SlackConfig {
+        token_env: input.token_env,
+        ..Default::default()
+    };
+    let typed = input.token.trim();
+    let client = if !typed.is_empty() && config.token_env.trim().is_empty() {
+        slack::Client::new(typed)
+    } else {
+        slack::Client::from_config(&state.home, &config)
+    };
+    let Some(client) = client else {
+        let problem = slack::setup_problem(&state.home, &config).unwrap_or_default();
+        return Err(StoreError::Invalid(problem).into());
+    };
+    let identity = tokio::task::spawn_blocking(move || client.identity())
+        .await?
+        .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
+    Ok(Json(identity))
+}
+
 async fn list_people(State(state): State<Shared>) -> ApiResult<Vec<people::Person>> {
     Ok(Json(
         people::Directory::load(&state.home.people_file())?.people,
@@ -873,10 +1156,14 @@ async fn refresh_links(state: &AppState) -> Result<()> {
     if let Err(e) = fetch_missing_pages(state, &config, &scan).await {
         eprintln!("warning: fetching wiki pages: {e:#}");
     }
+    if let Err(e) = refresh_slack(state, &config, &store, &scan).await {
+        eprintln!("warning: refreshing Slack threads: {e:#}");
+    }
     // Fill empty titles and authors from what was fetched.
     for project in scan.projects.iter().filter(|p| !p.archived) {
         let needs = project.links.iter().any(|l| {
-            (l.kind == "jira" || l.kind == "wiki") && (l.title.is_empty() || l.authors.is_empty())
+            matches!(l.kind.as_str(), "jira" | "wiki" | "slack")
+                && (l.title.is_empty() || l.authors.is_empty())
         });
         if needs {
             let _guard = state.write_lock.lock().await;
@@ -884,6 +1171,48 @@ async fn refresh_links(state: &AppState) -> Result<()> {
                 eprintln!("warning: updating links of {}: {e:#}", project.id);
             }
         }
+    }
+    Ok(())
+}
+
+/// Slack threads: monitored ones every polling interval (new todos), others
+/// only while they lack a title or authors.
+async fn refresh_slack(
+    state: &AppState,
+    config: &Config,
+    store: &Store,
+    scan: &crate::store::Scan,
+) -> Result<()> {
+    let Some(client) = slack::Client::from_config(&state.home, &config.slack) else {
+        return Ok(());
+    };
+    let max_age = u64::from(config.slack.poll_minutes) * 60;
+    let now = now_secs();
+    let mut targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    {
+        let slack_state = state.slack_state.read().await;
+        for project in scan.projects.iter().filter(|p| !p.archived) {
+            for link in project.links.iter().filter(|l| l.kind == "slack") {
+                let incomplete = link.title.is_empty() || link.authors.is_empty();
+                if !link.monitor && !incomplete {
+                    continue;
+                }
+                let due = slack_state
+                    .threads
+                    .get(&link.url)
+                    .is_none_or(|t| now.saturating_sub(t.fetched_at) >= max_age);
+                if !due {
+                    continue;
+                }
+                let entry = targets.entry(link.url.clone()).or_default();
+                if link.monitor && !entry.contains(&project.id) {
+                    entry.push(project.id.clone());
+                }
+            }
+        }
+    }
+    if !targets.is_empty() {
+        refresh_threads(state, client, store, targets).await?;
     }
     Ok(())
 }
@@ -1031,6 +1360,13 @@ async fn put_settings(
     new.roles.available = clean_list(new.roles.available);
     new.dates.labels = clean_list(new.dates.labels);
     new.jira.people_fields = clean_list(new.jira.people_fields);
+    new.slack.todo_reactions = clean_list(
+        new.slack
+            .todo_reactions
+            .iter()
+            .map(|r| r.trim().trim_matches(':').to_string())
+            .collect(),
+    );
     new.validate()
         .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
 

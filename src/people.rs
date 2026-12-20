@@ -18,7 +18,10 @@ pub struct Person {
     /// JIRA account id (Cloud) or user name (Server/Data Center).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub jira_id: String,
-    /// Where the person was seen, e.g. `jira`, `project`.
+    /// Slack user id.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub slack_id: String,
+    /// Where the person was seen, e.g. `jira`, `project`, `slack`.
     pub sources: Vec<String>,
     /// `YYYY-MM-DD` of the last time the person was seen.
     pub last_seen: String,
@@ -53,6 +56,7 @@ impl Directory {
         let name = person.name.trim();
         let email = person.email.trim();
         let jira_id = person.jira_id.trim();
+        let slack_id = person.slack_id.trim();
         if name.is_empty() && email.is_empty() {
             return false;
         }
@@ -62,6 +66,7 @@ impl Directory {
             .iter()
             .position(|p| same(email, &p.email))
             .or_else(|| self.people.iter().position(|p| same(jira_id, &p.jira_id)))
+            .or_else(|| self.people.iter().position(|p| same(slack_id, &p.slack_id)))
             .or_else(|| {
                 // Only match by name if the emails do not contradict each other.
                 self.people
@@ -80,7 +85,11 @@ impl Directory {
             entry.name = name.to_string();
         }
         // Emails and ids differing only in case are the same; keep the stored one.
-        for (field, value) in [(&mut entry.email, email), (&mut entry.jira_id, jira_id)] {
+        for (field, value) in [
+            (&mut entry.email, email),
+            (&mut entry.jira_id, jira_id),
+            (&mut entry.slack_id, slack_id),
+        ] {
             if !value.is_empty() && !value.eq_ignore_ascii_case(field) {
                 *field = value.to_string();
             }
@@ -109,6 +118,7 @@ mod tests {
             name: name.into(),
             email: email.into(),
             jira_id: jira_id.into(),
+            slack_id: String::new(),
             sources: vec![source.into()],
             last_seen: "2026-12-20".into(),
         }

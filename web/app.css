@@ -558,3 +558,12 @@ a.item-sub:hover { color: var(--accent-text); }
 li.dragging { opacity: 0.45; }
 li.drop-before { box-shadow: inset 0 2px 0 var(--accent) !important; }
 li.drop-after { box-shadow: inset 0 -2px 0 var(--accent) !important; }
+
+/* --- Slack ------------------------------------------------------------------------ */
+
+.monitor-badge { color: var(--accent-text); background: var(--accent-soft); padding: 0.05rem 0.5rem; border-radius: 999px; white-space: nowrap; }
+.todo-source { flex: none; font-size: var(--fs-small); opacity: 0.75; }
+.editor label.checkbox.monitor-field {
+  display: flex; align-items: flex-start; gap: 0.5rem; font-size: var(--fs-body); font-weight: normal; color: var(--text); cursor: pointer;
+}
+.editor label.checkbox.monitor-field input { margin-top: 0.3rem; flex: none; }

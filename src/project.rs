@@ -88,12 +88,17 @@ pub struct LegacyTodo {
 }
 
 impl LegacyLink {
-    fn into_link(self) -> Link {
+    fn into_link(mut self) -> Link {
+        let monitor = self
+            .extra
+            .remove("monitor")
+            .is_some_and(|v| v.as_bool().unwrap_or(false));
         Link {
             title: self.title,
             url: self.url,
             kind: self.kind,
             authors: Vec::new(),
+            monitor,
             description: self.description,
             todos: self
                 .todos
@@ -470,7 +475,8 @@ Move all services to Okta.
         // Legacy front matter links are moved to the links section.
         assert!(doc.front.links.is_empty());
         let link = &doc.links[0];
-        assert_eq!(link.extra, vec!["- monitor: true"]);
+        assert!(link.monitor);
+        assert!(link.extra.is_empty());
         assert_eq!(link.description, "Scope of the migration");
         assert_eq!(link.todos.len(), 2);
         assert_eq!(link.todos[0].due, "2027-01-05");
@@ -502,7 +508,7 @@ Move all services to Okta.
             "{rendered}"
         );
         assert!(rendered.ends_with(
-            "- one\n\n## People\n\n- name: Jane Doe\n  email: jane@example.com\n  role: architect\n  slack: U012\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n  - monitor: true\n"
+            "- one\n\n## People\n\n- name: Jane Doe\n  email: jane@example.com\n  role: architect\n  slack: U012\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - monitor: true\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n"
         ), "{rendered}");
         assert_eq!(ProjectDoc::parse(&rendered).unwrap(), doc);
     }

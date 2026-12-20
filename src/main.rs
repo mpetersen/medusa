@@ -9,6 +9,7 @@ mod people;
 mod project;
 mod server;
 mod service;
+mod slack;
 mod store;
 mod todos;
 mod wiki;
