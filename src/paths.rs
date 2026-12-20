@@ -117,6 +117,32 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `KEY=value` lines of an env file such as `~/.medusa/medusa.env` (`#`
+/// comments, optional `export` and quotes). Missing file: no entries.
+pub fn read_env_file(path: &Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(value);
+            (!key.is_empty()).then(|| (key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
 /// Writes a secret with permissions 0600 (atomically); an empty value
 /// removes it.
 pub fn write_secret(path: &Path, value: &str) -> Result<()> {
@@ -158,6 +184,24 @@ mod tests {
         assert_eq!(expand_tilde("~/vault"), home.join("vault"));
         assert_eq!(expand_tilde("/abs/~/x"), PathBuf::from("/abs/~/x"));
         assert_eq!(expand_tilde("~other"), PathBuf::from("~other"));
+    }
+
+    #[test]
+    fn env_file_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("medusa.env");
+        assert!(read_env_file(&file).is_empty());
+        std::fs::write(
+            &file,
+            "# comment\nA=1\nexport B = \"two words\"\nC='x=y'\n=bad\nnoequals\n",
+        )
+        .unwrap();
+        let entries = read_env_file(&file);
+        let expected = [("A", "1"), ("B", "two words"), ("C", "x=y")];
+        assert_eq!(entries.len(), expected.len());
+        for ((k, v), (ek, ev)) in entries.iter().zip(expected) {
+            assert_eq!((k.as_str(), v.as_str()), (ek, ev));
+        }
     }
 
     #[test]

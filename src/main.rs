@@ -102,29 +102,11 @@ fn serve(home: MedusaHome) -> Result<()> {
 /// Loads `KEY=value` lines from `~/.medusa/medusa.env` without overriding
 /// variables that are already set. Must run before any threads are spawned.
 fn load_env_file(home: &MedusaHome) {
-    let Ok(text) = std::fs::read_to_string(home.env_file()) else {
-        return;
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value);
-        if !key.is_empty() && std::env::var_os(key).is_none() {
+    for (key, value) in paths::read_env_file(&home.env_file()) {
+        if std::env::var_os(&key).is_none() {
             // SAFETY: called from `serve` before the async runtime (or any
             // other thread) is started.
-            unsafe { std::env::set_var(key, value) };
+            unsafe { std::env::set_var(&key, value) };
         }
     }
 }

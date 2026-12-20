@@ -205,6 +205,28 @@ function relativeTime(secs) {
   return `${d} day${d === 1 ? "" : "s"} ago`;
 }
 
+/**
+ * People from the directory matching a query: every word must occur in the
+ * name or email (case-insensitive). Names starting with the query come first.
+ */
+function matchPeople(people, query, limit = 8) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const first = words[0];
+  return people
+    .filter((m) => {
+      const hay = `${m.name || ""} ${m.email || ""}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    })
+    .map((m, i) => [m, i])
+    .sort((a, b) => {
+      const starts = (m) => ((m.name || m.email || "").toLowerCase().startsWith(first) ? 0 : 1);
+      return starts(a[0]) - starts(b[0]) || a[1] - b[1];
+    })
+    .map(([m]) => m)
+    .slice(0, limit);
+}
+
 /** Today in local time as `YYYY-MM-DD`. */
 function todayIso() {
   const t = new Date();
@@ -1504,9 +1526,6 @@ async function viewProject(id) {
     return list;
   }
 
-  // The people directory (~/.medusa/people.json), loaded once per page.
-  let directory = null;
-  const loadDirectory = () => (directory ||= api("GET", "/api/people").catch(() => []));
 
   /**
    * Suggestions from the people directory while typing a name or email.
@@ -1515,6 +1534,9 @@ async function viewProject(id) {
    */
   function peopleSuggestions(name, email, next) {
     const list = h("ul", { class: "suggestions hidden", role: "listbox" });
+    // The people directory (~/.medusa/people.json), loaded fresh for each
+    // editor: JIRA refreshes may have added people since the page was opened.
+    const directory = api("GET", "/api/people").catch(() => []);
     let matches = [];
     let active = -1;
 
@@ -1551,18 +1573,10 @@ async function viewProject(id) {
       list.classList.toggle("hidden", !matches.length);
     };
     const update = async (input) => {
-      const q = input.value.trim().toLowerCase();
-      const people = await loadDirectory();
-      if (input.value.trim().toLowerCase() !== q) return; // typed on meanwhile
-      const words = q.split(/\s+/).filter(Boolean);
-      matches = words.length
-        ? people
-            .filter((m) => {
-              const hay = `${m.name} ${m.email}`.toLowerCase();
-              return words.every((w) => hay.includes(w)) && !(m.name === name.value.trim() && m.email === email.value.trim());
-            })
-            .slice(0, 6)
-        : [];
+      const q = input.value;
+      const people = await directory;
+      if (input.value !== q) return; // typed on meanwhile
+      matches = matchPeople(people, q);
       active = matches.length ? 0 : -1;
       show();
     };
@@ -1784,10 +1798,30 @@ async function viewSettings() {
   const jiraToken = h("input", {
     type: "password",
     autocomplete: "off",
-    placeholder: st.jira.token_set ? "•••••••• stored — type to replace" : "API token or personal access token",
+    placeholder: st.jira.token_stored ? "•••••••• stored — type to replace" : "API token or personal access token",
   });
   const jiraTokenEnv = h("input", { type: "text", value: config.jira.token_env, placeholder: "Optional, e.g. MEDUSA_JIRA_TOKEN" });
+  // A named environment variable replaces the stored token entirely.
+  const tokenField = h("label", {});
+  const envNote = h("p", { class: "small muted env-note" });
+  const syncTokenSource = () => {
+    const variable = jiraTokenEnv.value.trim();
+    tokenField.classList.toggle("hidden", !!variable);
+    envNote.classList.toggle("hidden", !variable);
+    envNote.replaceChildren(
+      "The token is read from ",
+      h("code", {}, variable),
+      ": add ",
+      h("code", {}, `${variable}=…`),
+      " to ",
+      h("code", {}, "~/.medusa/medusa.env"),
+      " (no restart needed). Variables from your shell are only seen when Medusa was started from that shell.",
+    );
+  };
+  jiraTokenEnv.addEventListener("input", syncTokenSource);
   const jiraMinutes = h("input", { type: "number", min: 5, value: config.jira.refresh_minutes });
+  const jiraPeopleFields = autosize(h("textarea", { rows: 4, placeholder: "PdM Lead\nArchitect\nEngineering Lead\nPgM Lead" }));
+  jiraPeopleFields.value = (config.jira.people_fields || []).join("\n");
 
   const lines = (el) => el.value.split("\n").map((s) => s.trim()).filter(Boolean);
 
@@ -1807,9 +1841,10 @@ async function viewSettings() {
       email: jiraEmail.value.trim(),
       token_env: jiraTokenEnv.value.trim(),
       refresh_minutes: Number(jiraMinutes.value) || 60,
+      people_fields: lines(jiraPeopleFields),
     };
     try {
-      if (jiraToken.value.trim()) {
+      if (jiraToken.value.trim() && !jiraTokenEnv.value.trim()) {
         await api("PUT", "/api/secrets/jira_token", { value: jiraToken.value.trim() });
         jiraToken.value = "";
       }
@@ -1829,15 +1864,36 @@ async function viewSettings() {
     }
   }
 
-  async function testJira() {
-    if (!(await saveSettings({ quiet: true }))) return;
+  /** Tests the values in the form as they are (nothing is saved). */
+  async function testJira(e) {
+    const button = e.currentTarget;
+    button.disabled = true;
     try {
-      const me = await api("POST", "/api/jira/test", {});
-      toast(`Connected to JIRA as ${me.name || me.email || me.id}`);
+      const me = await api("POST", "/api/jira/test", {
+        base_url: jiraUrl.value.trim().replace(/\/+$/, ""),
+        email: jiraEmail.value.trim(),
+        token_env: jiraTokenEnv.value.trim(),
+        token: jiraToken.value.trim(),
+        people_fields: lines(jiraPeopleFields),
+      });
+      const found = me.people_fields.found.map((f) => (f.id.startsWith("customfield_") ? `${f.name} (${f.id})` : f.name));
+      const unknown = me.people_fields.unknown;
+      toast(
+        [
+          `Connected to JIRA as ${me.name || me.email || me.id}.`,
+          found.length ? `People fields found: ${found.join(", ")}.` : "",
+          unknown.length ? `Not found in JIRA: ${unknown.join(", ")} (check the spelling).` : "",
+          "Save the settings to use it.",
+        ]
+          .filter(Boolean)
+          .join(" "),
+        unknown.length ? "error" : "info",
+      );
     } catch (err) {
       toast(err.message, "error");
+    } finally {
+      button.disabled = false;
     }
-    route();
   }
 
   async function removeJiraToken() {
@@ -1882,6 +1938,7 @@ async function viewSettings() {
       { class: "panel" },
       h("h2", { class: "panel-title" }, "JIRA"),
       h("p", { class: "muted small" }, "Medusa shows status, assignee and more for JIRA links. The token is only sent to this JIRA server."),
+      st.jira.problem ? h("p", { class: "notice warn small" }, `JIRA is not working yet: ${st.jira.problem}.`) : null,
       h("label", {}, "JIRA URL", jiraUrl, h("small", {}, "Links to other hosts are not fetched.")),
       h(
         "label",
@@ -1890,21 +1947,32 @@ async function viewSettings() {
         jiraEmail,
         h("small", {}, "Jira Cloud: your account email (used with an API token). Jira Server/Data Center: leave empty and use a personal access token."),
       ),
-      h(
-        "label",
-        {},
+      (tokenField.replaceChildren(
         "Token",
         jiraToken,
         h(
           "small",
           {},
-          st.jira.token_set ? "A token is stored in ~/.medusa/secrets/jira_token. " : "Stored in ~/.medusa/secrets/jira_token (only readable by you). ",
-          st.jira.token_set ? h("button", { type: "button", class: "link-button danger inline", onclick: removeJiraToken }, "Remove token") : null,
+          st.jira.token_stored ? "A token is stored in ~/.medusa/secrets/jira_token. " : "Stored in ~/.medusa/secrets/jira_token (only readable by you). ",
+          st.jira.token_stored ? h("button", { type: "button", class: "link-button danger inline", onclick: removeJiraToken }, "Remove token") : null,
         ),
       ),
-      h("label", {}, "Token from environment variable", jiraTokenEnv, h("small", {}, "Optional. Used instead of the stored token if set (see ~/.medusa/medusa.env).")),
+      tokenField),
+      h("label", {}, "Token from environment variable", jiraTokenEnv, h("small", {}, "Optional. If set, the token is read only from this variable.")),
+      envNote,
       h("label", {}, "Refresh every (minutes)", jiraMinutes),
-      h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testJira }, "Save and test connection")),
+      h(
+        "label",
+        {},
+        "People fields",
+        jiraPeopleFields,
+        h(
+          "small",
+          {},
+          "One per line: JIRA fields that hold people, as named in JIRA (e.g. PdM Lead) or by id (e.g. customfield_10042). Assignee and reporter are always included. Test connection shows which fields were found.",
+        ),
+      ),
+      h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testJira }, "Test connection")),
     ),
     h(
       "section",
@@ -1921,6 +1989,7 @@ async function viewSettings() {
     h("div", { class: "actions" }, h("button", { type: "submit", class: "button primary" }, "Save settings")),
   );
 
+  syncTokenSource();
   setView(
     "settings",
     h(

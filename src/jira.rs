@@ -29,6 +29,29 @@ pub struct User {
     pub id: String,
 }
 
+/// The people in one (custom) field of an issue.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Role {
+    /// The field's name as shown in JIRA, e.g. `PdM Lead`.
+    pub field: String,
+    pub users: Vec<User>,
+}
+
+/// A configured people field, resolved to its JIRA field id.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PeopleField {
+    pub id: String,
+    pub name: String,
+}
+
+/// Configured people fields: those found in JIRA, and names that were not.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PeopleFields {
+    pub found: Vec<PeopleField>,
+    pub unknown: Vec<String>,
+}
+
 /// Cached data of one issue. `error` is set if the last refresh failed; the
 /// data of the last successful refresh is kept.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -43,6 +66,9 @@ pub struct Issue {
     pub priority: String,
     pub assignee: Option<User>,
     pub reporter: Option<User>,
+    /// People from the configured people fields (e.g. "PdM Lead"), in the
+    /// configured order; fields without a value are left out.
+    pub roles: Vec<Role>,
     /// `YYYY-MM-DD` or empty.
     pub due: String,
     /// Unix seconds of the last refresh attempt.
@@ -113,16 +139,55 @@ pub fn is_configured_host(config: &JiraConfig, url: &str) -> bool {
     !base.is_empty() && host_of(url) == base
 }
 
-/// The token from the environment variable named in the config, else from
-/// the secrets file.
+/// The token. If the config names an environment variable, the token comes
+/// only from there: `~/.medusa/medusa.env` (read now, so edits apply without a
+/// restart), else Medusa's process environment. Otherwise it comes from the
+/// secrets file `~/.medusa/secrets/jira_token`.
 pub fn token(home: &MedusaHome, config: &JiraConfig) -> Option<String> {
-    let from_env = (!config.token_env.trim().is_empty())
-        .then(|| std::env::var(config.token_env.trim()).ok())
-        .flatten();
-    from_env
-        .or_else(|| std::fs::read_to_string(home.secret_file("jira_token")).ok())
+    let var = config.token_env.trim();
+    let token = if var.is_empty() {
+        std::fs::read_to_string(home.secret_file("jira_token")).ok()
+    } else {
+        crate::paths::read_env_file(&home.env_file())
+            .into_iter()
+            .find(|(key, _)| key == var)
+            .map(|(_, value)| value)
+            .or_else(|| std::env::var(var).ok())
+    };
+    token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
+}
+
+/// A problem with the configured URL, as a message for the user.
+pub fn setup_problem_url(config: &JiraConfig) -> Option<String> {
+    let base = config.base_url.trim();
+    if base.is_empty() {
+        return Some("enter the JIRA URL (Settings → JIRA)".into());
+    }
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return Some("the JIRA URL must start with https://".into());
+    }
+    None
+}
+
+/// Why no client can be built, as a message for the user; `None` if ready.
+pub fn setup_problem(home: &MedusaHome, config: &JiraConfig) -> Option<String> {
+    if let Some(problem) = setup_problem_url(config) {
+        return Some(problem);
+    }
+    if token(home, config).is_some() {
+        return None;
+    }
+    let var = config.token_env.trim();
+    Some(if var.is_empty() {
+        "enter a JIRA token (Settings → JIRA)".into()
+    } else {
+        format!(
+            "the environment variable {var} is not set for Medusa; add `{var}=…` to {}",
+            home.env_file().display()
+        )
+    })
 }
 
 /// A configured JIRA client.
@@ -130,16 +195,24 @@ pub struct Client {
     agent: ureq::Agent,
     base_url: String,
     auth: String,
+    /// The email used for basic auth; empty for bearer auth (for messages).
+    email: String,
 }
 
 impl Client {
-    /// `None` if no base URL or token is configured.
+    /// `None` if no base URL or token is configured (see [`setup_problem`]).
     pub fn new(home: &MedusaHome, config: &JiraConfig) -> Option<Self> {
+        Self::with_token(config, &token(home, config)?)
+    }
+
+    /// A client with an explicit token (e.g. one typed into the settings form
+    /// and not saved yet).
+    pub fn with_token(config: &JiraConfig, token: &str) -> Option<Self> {
         let base_url = config.base_url.trim().trim_end_matches('/').to_string();
-        if base_url.is_empty() {
+        let token = token.trim();
+        if base_url.is_empty() || token.is_empty() {
             return None;
         }
-        let token = token(home, config)?;
         let email = config.email.trim();
         let auth = if email.is_empty() {
             format!("Bearer {token}")
@@ -150,6 +223,7 @@ impl Client {
             agent: agent(),
             base_url,
             auth,
+            email: email.to_string(),
         })
     }
 
@@ -163,15 +237,77 @@ impl Client {
             .call()
             .map_err(|e| anyhow!("cannot reach JIRA: {e}"))?;
         let status = response.status().as_u16();
-        match status {
-            200..=299 => response
+        if (200..300).contains(&status) {
+            return response
                 .body_mut()
                 .read_json::<Value>()
-                .context("JIRA sent an unreadable answer"),
-            401 => Err(anyhow!("JIRA rejected the credentials (401)")),
-            403 => Err(anyhow!("no permission in JIRA (403)")),
-            404 => Err(anyhow!("not found in JIRA, or no access (404)")),
-            _ => Err(anyhow!("JIRA answered with status {status}")),
+                .context("JIRA sent an unreadable answer");
+        }
+        let login_reason = response
+            .headers()
+            .get("X-Seraph-LoginReason")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(16 * 1024)
+            .read_to_string()
+            .unwrap_or_default();
+        let mut detail = jira_message(&body);
+        if !login_reason.is_empty() && !login_reason.eq_ignore_ascii_case("OK") {
+            detail.push(format!("login reason: {login_reason}"));
+        }
+        let detail = if detail.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<&str> = detail
+                .iter()
+                .map(|d| d.trim().trim_end_matches('.'))
+                .collect();
+            format!(" JIRA says: {}.", parts.join("; "))
+        };
+        Err(match status {
+            401 => anyhow!(
+                "JIRA rejected the credentials (401, {}).{detail}{}",
+                self.auth_description(),
+                self.auth_hint()
+            ),
+            403 => anyhow!("no permission in JIRA (403).{detail}"),
+            404 => anyhow!("not found in JIRA, or no access (404).{detail}"),
+            _ => anyhow!("JIRA answered with status {status}.{detail}"),
+        })
+    }
+
+    fn is_cloud(&self) -> bool {
+        host_of(&self.base_url).ends_with(".atlassian.net")
+    }
+
+    /// How the token was sent (never the token itself).
+    fn auth_description(&self) -> String {
+        if self.email.is_empty() {
+            "sent as a personal access token (Bearer), no email".into()
+        } else {
+            format!("sent as email {} + API token (Basic)", self.email)
+        }
+    }
+
+    /// A likely cause of a 401 for this setup.
+    fn auth_hint(&self) -> &'static str {
+        match (self.is_cloud(), self.email.is_empty()) {
+            (true, true) => {
+                " Jira Cloud needs your Atlassian account email together with an API token: enter the email in Settings → JIRA."
+            }
+            (true, false) => {
+                " Check that the email is the one of your Atlassian account and that the token is a classic API token (id.atlassian.com → Security → \"Create API token\", not \"with scopes\"); scoped tokens do not work with the site URL."
+            }
+            (false, false) => {
+                " For a personal access token (Jira Server/Data Center), leave the email empty; with an email, the token is sent as a password."
+            }
+            (false, true) => {
+                " Check that the personal access token is valid and not expired (JIRA → Profile → Personal Access Tokens)."
+            }
         }
     }
 
@@ -180,10 +316,70 @@ impl Client {
         Ok(user(&self.get("/rest/api/2/myself")?).unwrap_or_default())
     }
 
-    pub fn issue(&self, key: &str) -> Result<Issue> {
-        let value = self.get(&format!("/rest/api/2/issue/{key}?fields={FIELDS}"))?;
-        Ok(parse_issue(key, &value))
+    /// Resolves configured people fields (names as shown in JIRA, or ids like
+    /// `customfield_10042`) to field ids, using JIRA's field list.
+    pub fn people_fields(&self, configured: &[String]) -> Result<PeopleFields> {
+        let configured: Vec<&str> = configured
+            .iter()
+            .map(|f| f.trim())
+            .filter(|f| !f.is_empty())
+            .collect();
+        if configured.is_empty() {
+            return Ok(PeopleFields::default());
+        }
+        let list = self.get("/rest/api/2/field")?;
+        Ok(resolve_fields(
+            &configured,
+            list.as_array().map(Vec::as_slice).unwrap_or(&[]),
+        ))
     }
+
+    pub fn issue(&self, key: &str, people_fields: &[PeopleField]) -> Result<Issue> {
+        let mut fields = FIELDS.to_string();
+        for field in people_fields {
+            fields.push(',');
+            fields.push_str(&field.id);
+        }
+        let value = self.get(&format!("/rest/api/2/issue/{key}?fields={fields}"))?;
+        Ok(parse_issue(key, &value, people_fields))
+    }
+}
+
+/// Error texts from a JIRA error response (`errorMessages`, `errors`,
+/// `message`); plain text bodies are shortened.
+fn jira_message(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match serde_json::from_str::<Value>(body) {
+        Ok(v) => {
+            if let Some(messages) = v["errorMessages"].as_array() {
+                out.extend(
+                    messages
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+            if let Some(errors) = v["errors"].as_object() {
+                out.extend(
+                    errors
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}: {v}"))),
+                );
+            }
+            if let Some(message) = v["message"].as_str() {
+                out.push(message.to_string());
+            }
+        }
+        Err(_) => {
+            // HTML login pages etc.: only short plain-text answers are useful.
+            let text = body.trim();
+            if !text.is_empty() && !text.starts_with('<') {
+                out.push(text.chars().take(200).collect());
+            }
+        }
+    }
+    out.retain(|m| !m.trim().is_empty());
+    out
 }
 
 /// An HTTP agent using the system's certificate store (so company CAs work).
@@ -240,7 +436,45 @@ fn user(v: &Value) -> Option<User> {
     })
 }
 
-fn parse_issue(key: &str, v: &Value) -> Issue {
+/// Matches configured names (case-insensitive) or ids against JIRA's field
+/// list (`[{ "id": "customfield_10042", "name": "PdM Lead", … }]`).
+fn resolve_fields(configured: &[&str], list: &[Value]) -> PeopleFields {
+    let mut out = PeopleFields::default();
+    for wanted in configured {
+        let found = list.iter().find(|f| {
+            f["id"].as_str() == Some(wanted)
+                || f["name"]
+                    .as_str()
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case(wanted))
+        });
+        match found {
+            Some(f) => {
+                let field = PeopleField {
+                    id: text(f, &["id"]),
+                    name: text(f, &["name"]),
+                };
+                if !out.found.contains(&field) {
+                    out.found.push(field);
+                }
+            }
+            None => out.unknown.push(wanted.to_string()),
+        }
+    }
+    out
+}
+
+/// The users in a field value: a single user, a list of users, or nothing.
+fn users(v: &Value) -> Vec<User> {
+    let all: Vec<User> = match v {
+        Value::Array(items) => items.iter().filter_map(user).collect(),
+        other => user(other).into_iter().collect(),
+    };
+    all.into_iter()
+        .filter(|u| !u.name.is_empty() || !u.email.is_empty())
+        .collect()
+}
+
+fn parse_issue(key: &str, v: &Value, people_fields: &[PeopleField]) -> Issue {
     let fields = &v["fields"];
     let found = text(v, &["key"]);
     Issue {
@@ -256,6 +490,14 @@ fn parse_issue(key: &str, v: &Value) -> Issue {
         priority: text(fields, &["priority", "name"]),
         assignee: user(&fields["assignee"]),
         reporter: user(&fields["reporter"]),
+        roles: people_fields
+            .iter()
+            .map(|f| Role {
+                field: f.name.clone(),
+                users: users(&fields[&f.id]),
+            })
+            .filter(|r| !r.users.is_empty())
+            .collect(),
         due: text(fields, &["duedate"]),
         ..Default::default()
     }
@@ -263,8 +505,14 @@ fn parse_issue(key: &str, v: &Value) -> Issue {
 
 /// Fetches one issue. On errors, the last good data (`cached`) is kept and
 /// the error is recorded.
-pub fn refresh(client: &Client, cached: Option<&Issue>, key: &str, now: u64) -> Issue {
-    match client.issue(key) {
+pub fn refresh(
+    client: &Client,
+    people_fields: &[PeopleField],
+    cached: Option<&Issue>,
+    key: &str,
+    now: u64,
+) -> Issue {
+    match client.issue(key, people_fields) {
         Ok(mut issue) => {
             if issue.key.is_empty() {
                 issue.key = key.to_string();
@@ -289,6 +537,7 @@ pub fn people_of(issue: &Issue, today: &str) -> Vec<people::Person> {
     [&issue.assignee, &issue.reporter]
         .into_iter()
         .flatten()
+        .chain(issue.roles.iter().flat_map(|r| &r.users))
         .map(|u| people::Person {
             name: u.name.clone(),
             email: u.email.clone(),
@@ -380,7 +629,7 @@ mod tests {
             "reporter":{"name":"bob","displayName":"Bob"}}}"#,
         )
         .unwrap();
-        let issue = parse_issue("AUTH-1", &json);
+        let issue = parse_issue("AUTH-1", &json, &[]);
         assert_eq!(issue.summary, "Migrate");
         assert_eq!(issue.status, "In Progress");
         assert_eq!(issue.status_category, "indeterminate");
@@ -394,8 +643,116 @@ mod tests {
         assert_eq!(people[0].email, "jane@example.com");
         // Unassigned issues have `"assignee": null`.
         let json: Value = serde_json::from_str(r#"{"fields":{"assignee":null}}"#).unwrap();
-        let issue = parse_issue("X-1", &json);
+        let issue = parse_issue("X-1", &json, &[]);
         assert!(issue.assignee.is_none());
+    }
+
+    #[test]
+    fn token_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = MedusaHome::at(dir.path());
+        let mut config = JiraConfig {
+            base_url: "https://acme.atlassian.net".into(),
+            ..Default::default()
+        };
+        assert_eq!(token(&home, &config), None);
+        assert!(
+            setup_problem(&home, &config)
+                .unwrap()
+                .contains("enter a JIRA token")
+        );
+        crate::paths::write_secret(&home.secret_file("jira_token"), "from-file\n").unwrap();
+        assert_eq!(token(&home, &config).as_deref(), Some("from-file"));
+        assert_eq!(setup_problem(&home, &config), None);
+
+        // A named variable is the only source; medusa.env is read on demand.
+        config.token_env = "MEDUSA_TEST_JIRA_TOKEN_UNSET".into();
+        assert_eq!(token(&home, &config), None);
+        assert!(
+            setup_problem(&home, &config)
+                .unwrap()
+                .contains("MEDUSA_TEST_JIRA_TOKEN_UNSET is not set")
+        );
+        std::fs::write(
+            home.env_file(),
+            "MEDUSA_TEST_JIRA_TOKEN_UNSET=\"from-env-file\"\n",
+        )
+        .unwrap();
+        assert_eq!(token(&home, &config).as_deref(), Some("from-env-file"));
+
+        config.base_url = String::new();
+        assert!(
+            setup_problem(&home, &config)
+                .unwrap()
+                .contains("enter the JIRA URL")
+        );
+        assert!(Client::with_token(&config, "t").is_none());
+    }
+
+    #[test]
+    fn people_fields() {
+        let list: Value = serde_json::from_str(
+            r#"[{"id":"reporter","name":"Reporter"},{"id":"customfield_10042","name":"PdM Lead","custom":true},
+                {"id":"customfield_10043","name":"Architect","custom":true},{"id":"customfield_10044","name":"Engineering Lead"}]"#,
+        )
+        .unwrap();
+        let resolved = resolve_fields(
+            &[
+                "pdm lead",
+                "customfield_10043",
+                "Engineering Lead",
+                "PgM Lead",
+                "PdM Lead",
+            ],
+            list.as_array().unwrap(),
+        );
+        let ids: Vec<_> = resolved
+            .found
+            .iter()
+            .map(|f| (f.id.as_str(), f.name.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("customfield_10042", "PdM Lead"),
+                ("customfield_10043", "Architect"),
+                ("customfield_10044", "Engineering Lead"),
+            ]
+        );
+        assert_eq!(resolved.unknown, vec!["PgM Lead"]);
+
+        let json: Value = serde_json::from_str(
+            r#"{"key":"A-1","fields":{
+                "customfield_10042":{"accountId":"acc-1","displayName":"Jane Doe","emailAddress":"jane@example.com"},
+                "customfield_10043":[{"name":"bob","displayName":"Bob"},{"name":"eve","displayName":"Eve"}],
+                "customfield_10044":null}}"#,
+        )
+        .unwrap();
+        let issue = parse_issue("A-1", &json, &resolved.found);
+        assert_eq!(issue.roles.len(), 2);
+        assert_eq!(issue.roles[0].field, "PdM Lead");
+        assert_eq!(issue.roles[0].users[0].name, "Jane Doe");
+        assert_eq!(issue.roles[1].users.len(), 2);
+        let names: Vec<_> = people_of(&issue, "2026-12-20")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, vec!["Jane Doe", "Bob", "Eve"]);
+    }
+
+    #[test]
+    fn error_messages() {
+        assert_eq!(
+            jira_message(r#"{"errorMessages":["Issue does not exist"],"errors":{"x":"bad"}}"#),
+            vec!["Issue does not exist", "x: bad"]
+        );
+        assert_eq!(
+            jira_message(r#"{"message":"Client must be authenticated"}"#),
+            vec!["Client must be authenticated"]
+        );
+        assert_eq!(jira_message("Unauthorized"), vec!["Unauthorized"]);
+        assert!(jira_message("<html>login</html>").is_empty());
+        assert!(jira_message("").is_empty());
     }
 
     #[test]

@@ -253,9 +253,14 @@ struct Status {
 #[derive(Serialize)]
 struct JiraStatus {
     base_url: String,
+    /// A token is available from the configured source.
     token_set: bool,
+    /// A token is stored in `~/.medusa/secrets/jira_token`.
+    token_stored: bool,
     /// Base URL and token are configured.
     ready: bool,
+    /// What is missing, if not ready (and JIRA is set up at all).
+    problem: Option<String>,
 }
 
 async fn status(State(state): State<Shared>) -> Json<Status> {
@@ -273,11 +278,15 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
         date_labels: config.dates.labels.clone(),
         statuses: STATUSES,
         jira: {
-            let token_set = jira::token(&state.home, &config.jira).is_some();
+            let problem = jira::setup_problem(&state.home, &config.jira);
+            let untouched =
+                config.jira.base_url.trim().is_empty() && config.jira.token_env.trim().is_empty();
             JiraStatus {
                 base_url: config.jira.base_url.trim().to_string(),
-                token_set,
-                ready: token_set && !config.jira.base_url.trim().is_empty(),
+                token_set: jira::token(&state.home, &config.jira).is_some(),
+                token_stored: state.home.secret_file("jira_token").is_file(),
+                ready: problem.is_none(),
+                problem: problem.filter(|_| !untouched),
             }
         },
     })
@@ -387,10 +396,8 @@ fn now_secs() -> u64 {
 async fn jira_client(state: &AppState) -> Result<jira::Client, ApiError> {
     let config = state.config.read().await.jira.clone();
     jira::Client::new(&state.home, &config).ok_or_else(|| {
-        ApiError(
-            StoreError::Conflict("JIRA is not set up yet (Settings → JIRA: URL and token)".into())
-                .into(),
-        )
+        let problem = jira::setup_problem(&state.home, &config).unwrap_or_default();
+        ApiError(StoreError::Conflict(format!("JIRA is not set up: {problem}")).into())
     })
 }
 
@@ -405,11 +412,20 @@ async fn refresh_issues(
         let cache = state.jira_cache.read().await;
         keys.iter().map(|k| cache.issues.get(k).cloned()).collect()
     };
+    let configured = state.config.read().await.jira.people_fields.clone();
     let issues = tokio::task::spawn_blocking(move || {
+        // Field names are resolved once per round (one request).
+        let fields = client
+            .people_fields(&configured)
+            .map(|f| f.found)
+            .unwrap_or_else(|e| {
+                eprintln!("warning: looking up JIRA people fields: {e:#}");
+                Vec::new()
+            });
         let now = now_secs();
         keys.iter()
             .zip(&cached)
-            .map(|(key, old)| jira::refresh(&client, old.as_ref(), key, now))
+            .map(|(key, old)| jira::refresh(&client, &fields, old.as_ref(), key, now))
             .collect::<Vec<_>>()
     })
     .await?;
@@ -466,13 +482,63 @@ async fn refresh_jira(
     Ok(Json(issues.remove(0)))
 }
 
-/// Connection test for the settings page.
-async fn test_jira(State(state): State<Shared>) -> ApiResult<jira::User> {
-    let client = jira_client(&state).await?;
-    let user = tokio::task::spawn_blocking(move || client.myself())
-        .await?
-        .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
-    Ok(Json(user))
+/// JIRA settings as currently entered in the settings form (not saved).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct JiraTestInput {
+    base_url: String,
+    email: String,
+    token_env: String,
+    /// A token typed into the form; empty means "the configured one".
+    token: String,
+    people_fields: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct JiraTestResult {
+    #[serde(flatten)]
+    user: jira::User,
+    people_fields: jira::PeopleFields,
+}
+
+/// Connection test for the settings page, using the values in the form.
+async fn test_jira(
+    State(state): State<Shared>,
+    Json(input): Json<JiraTestInput>,
+) -> ApiResult<JiraTestResult> {
+    let config = crate::config::JiraConfig {
+        base_url: input.base_url,
+        email: input.email,
+        token_env: input.token_env,
+        ..Default::default()
+    };
+    let typed = input.token.trim();
+    let client = if !typed.is_empty() && config.token_env.trim().is_empty() {
+        jira::Client::with_token(&config, typed)
+    } else {
+        jira::Client::new(&state.home, &config)
+    };
+    let client = match client {
+        Some(client) if jira::setup_problem_url(&config).is_none() => client,
+        _ => {
+            let problem = jira::setup_problem_url(&config)
+                .or_else(|| jira::setup_problem(&state.home, &config))
+                .unwrap_or_default();
+            return Err(StoreError::Invalid(problem).into());
+        }
+    };
+    let people_fields = input.people_fields;
+    let result = tokio::task::spawn_blocking(move || {
+        let user = client.myself()?;
+        let people_fields = client.people_fields(&people_fields)?;
+        anyhow::Ok(JiraTestResult {
+            user,
+            people_fields,
+        })
+    })
+    .await?
+    .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -609,6 +675,7 @@ async fn put_settings(
     new.storage.ignore = clean_list(new.storage.ignore);
     new.roles.available = clean_list(new.roles.available);
     new.dates.labels = clean_list(new.dates.labels);
+    new.jira.people_fields = clean_list(new.jira.people_fields);
     new.validate()
         .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
 

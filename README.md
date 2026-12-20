@@ -384,13 +384,22 @@ Set up in **Settings → JIRA**:
   to this server; links to other hosts are not fetched.
 - **Email + API token** for Jira Cloud (basic auth), or **no email + personal
   access token** for Jira Server/Data Center (bearer auth).
-- The token is stored in `~/.medusa/secrets/jira_token` (mode `0600`), or read
-  from an environment variable (e.g. defined in `~/.medusa/medusa.env`).
-- **Save and test connection** checks the credentials.
+- The token is stored in `~/.medusa/secrets/jira_token` (mode `0600`).
+  Alternatively, name an environment variable: the token is then read only
+  from that variable, no token needs to be entered. Define it in
+  `~/.medusa/medusa.env` (read when needed, no restart required); variables
+  from your shell are only seen if Medusa was started from that shell.
+- **People fields:** JIRA fields that hold people besides assignee and
+  reporter, e.g. `PdM Lead`, `Architect`, `Engineering Lead`, `PgM Lead`.
+  These are usually custom fields with instance-specific ids, so they are
+  configured by the name shown in JIRA (Medusa looks up the id) or by id
+  (`customfield_10042`). Single- and multi-user fields are supported.
+- **Test connection** checks the values in the form, without saving them,
+  and reports which people fields were found.
 
 For each JIRA link (`…/browse/KEY-123`, `…?selectedIssue=KEY-123`, …), Medusa
-fetches the issue's **summary, status, assignee, reporter, type, priority, and
-due date**:
+fetches the issue's **summary, status, assignee, reporter, type, priority, due
+date, and the configured people fields**:
 
 - Shown with the link: the issue key, the summary (used as the title if the
   link has none), a status pill, the assignee, type, priority, due date, and
@@ -402,7 +411,8 @@ due date**:
   `project.md`.
 - Uses the system's certificate store, so company CAs work.
 
-Assignees and reporters are added to the **people directory**, see
+Everyone found (assignee, reporter, people fields) is added to the **people
+directory**, see
 [People Autocomplete](#people-autocomplete).
 
 ### People Autocomplete

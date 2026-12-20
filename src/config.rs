@@ -36,6 +36,9 @@ pub struct JiraConfig {
     pub token_env: String,
     /// How often linked issues are refreshed.
     pub refresh_minutes: u32,
+    /// Fields holding people, besides assignee and reporter: names as shown
+    /// in JIRA (e.g. `PdM Lead`) or ids (e.g. `customfield_10042`).
+    pub people_fields: Vec<String>,
 }
 
 impl Default for JiraConfig {
@@ -45,6 +48,7 @@ impl Default for JiraConfig {
             email: String::new(),
             token_env: String::new(),
             refresh_minutes: 60,
+            people_fields: Vec::new(),
         }
     }
 }
