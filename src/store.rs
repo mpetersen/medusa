@@ -296,7 +296,7 @@ impl Store {
             title,
             status: front.status,
             tags: front.tags,
-            people: front
+            people: doc
                 .people
                 .into_iter()
                 .map(|p| PersonDto {
@@ -640,24 +640,22 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
     doc.front.title = input.title.clone();
     doc.front.status = input.status.clone();
     doc.front.tags = input.tags.clone();
-    doc.front.people = input
+    let old_people = std::mem::take(&mut doc.people);
+    doc.people = input
         .people
         .iter()
         .map(|p| {
-            let extra = old
-                .people
-                .iter()
-                .find(|o| {
-                    (!p.email.is_empty() && o.email == p.email)
-                        || (!p.name.is_empty() && o.name == p.name)
-                })
-                .map(|o| o.extra.clone())
-                .unwrap_or_default();
+            // Keep unknown properties and notes (matched by email, then name).
+            let previous = old_people.iter().find(|o| {
+                (!p.email.is_empty() && o.email.eq_ignore_ascii_case(&p.email))
+                    || (!p.name.is_empty() && o.name == p.name)
+            });
             Person {
                 name: p.name.clone(),
                 email: p.email.clone(),
                 role: p.role.clone(),
-                extra,
+                extra: previous.map(|o| o.extra.clone()).unwrap_or_default(),
+                notes: previous.map(|o| o.notes.clone()).unwrap_or_default(),
             }
         })
         .collect();

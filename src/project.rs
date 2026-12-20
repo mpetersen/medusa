@@ -11,6 +11,8 @@ use serde_norway::Value;
 
 use crate::links::{self, Link};
 use crate::markdown::split_section;
+use crate::members;
+pub use crate::members::Person;
 use crate::todos::{self, Todo};
 
 pub const PROJECT_FILE: &str = "project.md";
@@ -21,16 +23,34 @@ fn default_status() -> String {
     "active".into()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Person {
-    #[serde(default)]
+/// A person as stored in the front matter by earlier versions. Read only:
+/// people are written to the `## People` section (see [`crate::members`]).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct LegacyPerson {
+    #[serde(default, deserialize_with = "de_scalar_string")]
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "de_scalar_string")]
     pub email: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "de_scalar_string")]
     pub role: String,
-    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(flatten, default)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl LegacyPerson {
+    fn into_person(self) -> Person {
+        Person {
+            name: self.name,
+            email: self.email,
+            role: self.role,
+            extra: self
+                .extra
+                .into_iter()
+                .map(|(k, v)| (k, inline_value(&v)))
+                .collect(),
+            notes: Vec::new(),
+        }
+    }
 }
 
 /// A link as stored in the front matter by earlier versions. Read only: links
@@ -136,12 +156,9 @@ pub struct FrontMatter {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub tags: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "de_null_vec",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub people: Vec<Person>,
+    /// Legacy people; moved to the `## People` section when parsing.
+    #[serde(default, deserialize_with = "de_null_vec", skip_serializing)]
+    pub people: Vec<LegacyPerson>,
     /// Legacy links; moved to the `## Links` section when parsing.
     #[serde(default, deserialize_with = "de_null_vec", skip_serializing)]
     pub links: Vec<LegacyLink>,
@@ -274,8 +291,12 @@ pub fn detect_link_kind(url: &str) -> &'static str {
 pub struct ProjectDoc {
     pub front: FrontMatter,
     /// Markdown body without the leading `# Title` heading and without the
-    /// `## Todos` and `## Links` sections.
+    /// `## People`, `## Todos` and `## Links` sections.
     pub description: String,
+    /// The `## People` section.
+    pub people: Vec<Person>,
+    /// Lines of the people section that do not belong to a person (kept).
+    pub people_notes: Vec<String>,
     /// The `## Todos` section (the project's own todos).
     pub todos: Vec<Todo>,
     /// Lines of the todos section that do not belong to a todo (kept).
@@ -312,10 +333,23 @@ impl ProjectDoc {
         let (mut links, link_notes) = section
             .map(|lines| links::parse_section(&lines))
             .unwrap_or_default();
+        let (rest, section) = split_section(&rest, "People");
+        let (mut people, people_notes) = section
+            .map(|lines| members::parse_section(&lines))
+            .unwrap_or_default();
         let (description, section) = split_section(&rest, "Todos");
         let (todos, todo_notes) = section
             .map(|lines| todos::parse_section(&lines))
             .unwrap_or_default();
+        for legacy in std::mem::take(&mut front.people) {
+            let known = people.iter().any(|p| {
+                (!legacy.email.is_empty() && p.email.eq_ignore_ascii_case(&legacy.email))
+                    || (!legacy.name.is_empty() && p.name == legacy.name)
+            });
+            if !known {
+                people.push(legacy.into_person());
+            }
+        }
         for legacy in std::mem::take(&mut front.links) {
             if !links.iter().any(|l| l.url == legacy.url) {
                 links.push(legacy.into_link());
@@ -324,6 +358,8 @@ impl ProjectDoc {
         Ok(Self {
             front,
             description: description.trim().to_string(),
+            people,
+            people_notes,
             todos,
             todo_notes,
             links,
@@ -341,7 +377,9 @@ impl ProjectDoc {
             out.push_str(description);
             out.push('\n');
         }
+        // Order: description, people, todos, links.
         for section in [
+            members::render_section(&self.people, &self.people_notes),
             todos::render_section(&self.todos, &self.todo_notes),
             links::render_section(&self.links, &self.link_notes),
         ] {
@@ -425,8 +463,10 @@ Move all services to Okta.
         let doc = ProjectDoc::parse(SAMPLE).unwrap();
         assert_eq!(doc.front.title, "Auth Migration");
         assert_eq!(doc.front.tags, vec!["security", "platform"]);
-        assert_eq!(doc.front.people[0].role, "architect");
-        assert!(doc.front.people[0].extra.contains_key("slack"));
+        // Legacy front matter people are moved to the people section.
+        assert!(doc.front.people.is_empty());
+        assert_eq!(doc.people[0].role, "architect");
+        assert_eq!(doc.people[0].extra, vec![("slack".into(), "U012".into())]);
         // Legacy front matter links are moved to the links section.
         assert!(doc.front.links.is_empty());
         let link = &doc.links[0];
@@ -457,9 +497,12 @@ Move all services to Okta.
         let rendered = doc.render().unwrap();
         assert!(rendered.starts_with("---\ntitle: Auth Migration\n"));
         assert!(rendered.contains("\n---\n\n# Auth Migration\n\nMove all services"));
-        assert!(!rendered.contains("links:"), "{rendered}");
+        assert!(
+            !rendered.contains("links:") && !rendered.contains("people:"),
+            "{rendered}"
+        );
         assert!(rendered.ends_with(
-            "- one\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n  - monitor: true\n"
+            "- one\n\n## People\n\n- name: Jane Doe\n  email: jane@example.com\n  role: architect\n  slack: U012\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n  - monitor: true\n"
         ), "{rendered}");
         assert_eq!(ProjectDoc::parse(&rendered).unwrap(), doc);
     }
@@ -483,7 +526,7 @@ Move all services to Okta.
         let doc = ProjectDoc::parse("---\ntitle: X\ntags: \"a, #b c\"\npeople:\nlinks: ~\n---\n")
             .unwrap();
         assert_eq!(doc.front.tags, vec!["a", "b", "c"]);
-        assert!(doc.front.people.is_empty() && doc.front.links.is_empty());
+        assert!(doc.people.is_empty() && doc.links.is_empty());
         let doc = ProjectDoc::parse("---\n---\nbody").unwrap();
         assert_eq!(doc.description, "body");
     }

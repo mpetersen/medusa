@@ -3,6 +3,7 @@ mod config;
 mod jira;
 mod links;
 mod markdown;
+mod members;
 mod paths;
 mod people;
 mod project;

@@ -205,7 +205,7 @@ editor are picked up while Medusa is running.
 
 ```
 Auth Migration/
-├── project.md               # metadata, people, description, todos, links
+├── project.md               # metadata, description, people, todos, links
 ├── meetings/                # one file per meeting series or one-off meeting
 │   ├── Weekly Sync.md
 │   ├── PM Check-in.md
@@ -219,24 +219,21 @@ Auth Migration/
 ### `project.md` Example
 
 Structured data lives in YAML front matter (readable by Obsidian's Properties
-and Dataview); free text lives in the body. Links live in their own
-`## Links` section of the body, so they read naturally in Obsidian and their
-todos are regular Markdown tasks.
+and Dataview); free text lives in the body. People, todos and links live in
+their own sections of the body, in this order: description, `## People`,
+`## Todos`, `## Links`. They read naturally in Obsidian, and todos are
+regular Markdown tasks.
+
+Each person is a list item with `name:`, `email:` and `role:` lines (empty
+ones are left out); other `key: value` lines, e.g. `slack:`, are kept. People
+in the front matter (written by earlier versions) are moved into the section
+on the next save, like links.
 
 ```markdown
 ---
 title: Auth Migration
 status: active
 tags: [security, platform]
-people:
-  - name: Jane Doe
-    email: jane.doe@example.com
-    role: architect
-    slack: U012ABCDEF
-    jira: 5b10ac8d82e05b22cc7d4ef5
-  - name: John Smith
-    email: john.smith@example.com
-    role: product-manager
 dates:
   - label: testing
     date: 2027-01-15
@@ -249,6 +246,16 @@ checkin:
 # Auth Migration
 
 Move all internal services from the legacy auth server to Okta.
+
+## People
+
+- name: Jane Doe
+  email: jane.doe@example.com
+  role: architect
+  slack: U012ABCDEF
+- name: John Smith
+  email: john.smith@example.com
+  role: product-manager
 
 ## Todos
 
