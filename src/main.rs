@@ -72,10 +72,10 @@ fn start(home: &MedusaHome) -> Result<()> {
 }
 
 fn serve(home: MedusaHome) -> Result<()> {
-    if let Some(pid) = service::running_pid(&home) {
-        if pid != std::process::id() {
-            bail!("Medusa is already running (pid {pid})");
-        }
+    if let Some(pid) = service::running_pid(&home)
+        && pid != std::process::id()
+    {
+        bail!("Medusa is already running (pid {pid})");
     }
     load_env_file(&home);
     let config = Config::load(&home)?;
@@ -125,7 +125,12 @@ fn load_env_file(home: &MedusaHome) {
 }
 
 fn install(home: &MedusaHome, no_start: bool) -> Result<()> {
-    for dir in [home.bin_dir(), home.secrets_dir(), home.index_dir(), home.logs_dir()] {
+    for dir in [
+        home.bin_dir(),
+        home.secrets_dir(),
+        home.index_dir(),
+        home.logs_dir(),
+    ] {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     {
@@ -170,7 +175,10 @@ fn install(home: &MedusaHome, no_start: bool) -> Result<()> {
 fn uninstall(home: &MedusaHome, yes: bool) -> Result<()> {
     let looks_like_medusa = home.config_file().exists() || home.binary().exists();
     if !looks_like_medusa {
-        bail!("{} does not look like a Medusa installation", home.root.display());
+        bail!(
+            "{} does not look like a Medusa installation",
+            home.root.display()
+        );
     }
     if !yes {
         print!(

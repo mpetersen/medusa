@@ -95,7 +95,9 @@ impl Config {
     pub fn load(home: &MedusaHome) -> Result<Self> {
         let path = home.config_file();
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -118,7 +120,8 @@ impl Config {
             bail!("port must be 1024 or higher");
         }
         let archive = self.storage.archive_folder.trim();
-        if archive.is_empty() || archive.contains(['/', '\\']) || archive == "." || archive == ".." {
+        if archive.is_empty() || archive.contains(['/', '\\']) || archive == "." || archive == ".."
+        {
             bail!("archive folder must be a single folder name");
         }
         if let Some(root) = self.root_path() {
@@ -152,7 +155,11 @@ mod tests {
     fn roundtrip_and_partial_files() {
         let dir = tempfile::tempdir().unwrap();
         let home = MedusaHome::at(dir.path());
-        std::fs::write(home.config_file(), "port = 5000\n[storage]\nroot = \"/tmp\"\n").unwrap();
+        std::fs::write(
+            home.config_file(),
+            "port = 5000\n[storage]\nroot = \"/tmp\"\n",
+        )
+        .unwrap();
         let mut config = Config::load(&home).unwrap();
         assert_eq!(config.port, 5000);
         assert_eq!(config.storage.archive_folder, "_Archive");

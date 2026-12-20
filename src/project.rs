@@ -59,13 +59,29 @@ pub struct FrontMatter {
     pub title: String,
     #[serde(default = "default_status")]
     pub status: String,
-    #[serde(default, deserialize_with = "de_tags", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "de_tags",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub tags: Vec<String>,
-    #[serde(default, deserialize_with = "de_null_vec", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "de_null_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub people: Vec<Person>,
-    #[serde(default, deserialize_with = "de_null_vec", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "de_null_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub links: Vec<Link>,
-    #[serde(default, deserialize_with = "de_null_vec", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "de_null_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub dates: Vec<ProjectDate>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -91,10 +107,7 @@ fn de_tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let value = Option::<Value>::deserialize(d)?;
     let raw: Vec<String> = match value {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(s)) => s
-            .split([',', ' '])
-            .map(str::to_string)
-            .collect(),
+        Some(Value::String(s)) => s.split([',', ' ']).map(str::to_string).collect(),
         Some(Value::Sequence(items)) => items
             .into_iter()
             .filter_map(|v| match v {
@@ -177,7 +190,9 @@ pub fn detect_link_kind(url: &str) -> &'static str {
         .unwrap_or("");
     if host.ends_with("slack.com") {
         "slack"
-    } else if host.contains("jira") || (host.ends_with("atlassian.net") && lower.contains("/browse/")) {
+    } else if host.contains("jira")
+        || (host.ends_with("atlassian.net") && lower.contains("/browse/"))
+    {
         "jira"
     } else if host.contains("wiki") || host.contains("confluence") || lower.contains("/wiki/") {
         "wiki"
@@ -205,15 +220,15 @@ impl ProjectDoc {
         };
         let mut body = body.trim_start_matches(['\n', '\r']);
         // Strip the leading H1 if it repeats the title (or if there is no title yet).
-        if let Some(first) = body.lines().next() {
-            if let Some(heading) = first.strip_prefix("# ") {
-                let heading = heading.trim();
-                if front.title.is_empty() {
-                    front.title = heading.to_string();
-                }
-                if heading == front.title {
-                    body = body[first.len()..].trim_start_matches(['\n', '\r']);
-                }
+        if let Some(first) = body.lines().next()
+            && let Some(heading) = first.strip_prefix("# ")
+        {
+            let heading = heading.trim();
+            if front.title.is_empty() {
+                front.title = heading.to_string();
+            }
+            if heading == front.title {
+                body = body[first.len()..].trim_start_matches(['\n', '\r']);
             }
         }
         Ok(Self {
@@ -305,7 +320,10 @@ Move all services to Okta.
         assert!(doc.front.dates[0].extra.contains_key("note"));
         assert!(doc.front.extra.contains_key("checkin"));
         assert!(doc.front.extra.contains_key("aliases"));
-        assert_eq!(doc.description, "Move all services to Okta.\n\n## Notes\n- one");
+        assert_eq!(
+            doc.description,
+            "Move all services to Okta.\n\n## Notes\n- one"
+        );
     }
 
     #[test]
@@ -333,7 +351,8 @@ Move all services to Okta.
 
     #[test]
     fn tolerant_values() {
-        let doc = ProjectDoc::parse("---\ntitle: X\ntags: \"a, #b c\"\npeople:\nlinks: ~\n---\n").unwrap();
+        let doc = ProjectDoc::parse("---\ntitle: X\ntags: \"a, #b c\"\npeople:\nlinks: ~\n---\n")
+            .unwrap();
         assert_eq!(doc.front.tags, vec!["a", "b", "c"]);
         assert!(doc.front.people.is_empty() && doc.front.links.is_empty());
         let doc = ProjectDoc::parse("---\n---\nbody").unwrap();
@@ -364,10 +383,22 @@ Move all services to Okta.
 
     #[test]
     fn link_kinds() {
-        assert_eq!(detect_link_kind("https://acme.slack.com/archives/C1/p1"), "slack");
-        assert_eq!(detect_link_kind("https://acme.atlassian.net/browse/AB-1"), "jira");
-        assert_eq!(detect_link_kind("https://jira.acme.com/browse/AB-1"), "jira");
-        assert_eq!(detect_link_kind("https://acme.atlassian.net/wiki/spaces/X"), "wiki");
+        assert_eq!(
+            detect_link_kind("https://acme.slack.com/archives/C1/p1"),
+            "slack"
+        );
+        assert_eq!(
+            detect_link_kind("https://acme.atlassian.net/browse/AB-1"),
+            "jira"
+        );
+        assert_eq!(
+            detect_link_kind("https://jira.acme.com/browse/AB-1"),
+            "jira"
+        );
+        assert_eq!(
+            detect_link_kind("https://acme.atlassian.net/wiki/spaces/X"),
+            "wiki"
+        );
         assert_eq!(detect_link_kind("https://wiki.acme.com/display/X"), "wiki");
         assert_eq!(detect_link_kind("https://example.com"), "other");
     }

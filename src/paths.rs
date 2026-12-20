@@ -18,10 +18,10 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         if let Ok(home) = user_home() {
             return home;
         }
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = user_home() {
-            return home.join(rest);
-        }
+    } else if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = user_home()
+    {
+        return home.join(rest);
     }
     PathBuf::from(path)
 }
@@ -122,6 +122,9 @@ mod tests {
         write_atomic(&file, b"one").unwrap();
         write_atomic(&file, b"two").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
-        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 }

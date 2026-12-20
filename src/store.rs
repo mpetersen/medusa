@@ -341,7 +341,10 @@ impl Store {
             self.prune_empty_groups(&current.group, &input.group);
             id = new_id;
         }
-        write_atomic(&self.dir_of(&id).join(PROJECT_FILE), doc.render()?.as_bytes())?;
+        write_atomic(
+            &self.dir_of(&id).join(PROJECT_FILE),
+            doc.render()?.as_bytes(),
+        )?;
         self.load(&id)
     }
 
@@ -454,7 +457,10 @@ impl Store {
             if !matches!(is_empty_dir(&dir), Ok(true)) || std::fs::remove_dir_all(&dir).is_err() {
                 break;
             }
-            group = group.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+            group = group
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
         }
     }
 
@@ -503,7 +509,9 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
     if input.tags.iter().any(|t| t.contains(char::is_whitespace)) {
         return Err(invalid("tags must not contain whitespace"));
     }
-    input.people.retain(|p| !p.name.trim().is_empty() || !p.email.trim().is_empty());
+    input
+        .people
+        .retain(|p| !p.name.trim().is_empty() || !p.email.trim().is_empty());
     for person in &mut input.people {
         person.name = person.name.trim().into();
         person.email = person.email.trim().into();
@@ -513,15 +521,23 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
     for link in &mut input.links {
         link.url = link.url.trim().into();
         link.title = link.title.trim().into();
-        if !(link.url.starts_with("https://") || link.url.starts_with("http://") || link.url.starts_with("obsidian://")) {
-            return Err(invalid(format!("link {:?} must start with http(s):// or obsidian://", link.url)));
+        if !(link.url.starts_with("https://")
+            || link.url.starts_with("http://")
+            || link.url.starts_with("obsidian://"))
+        {
+            return Err(invalid(format!(
+                "link {:?} must start with http(s):// or obsidian://",
+                link.url
+            )));
         }
         link.kind = match link.kind.trim() {
             "" | "auto" => detect_link_kind(&link.url).into(),
             k => k.into(),
         };
     }
-    input.dates.retain(|d| !d.label.trim().is_empty() || !d.date.trim().is_empty());
+    input
+        .dates
+        .retain(|d| !d.label.trim().is_empty() || !d.date.trim().is_empty());
     for date in &mut input.dates {
         date.label = date.label.trim().into();
         date.date = date.date.trim().into();
@@ -529,7 +545,10 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
             return Err(invalid(format!("date {} needs a label", date.date)));
         }
         if !is_valid_date(&date.date) {
-            return Err(invalid(format!("{:?} needs a valid date (YYYY-MM-DD)", date.label)));
+            return Err(invalid(format!(
+                "{:?} needs a valid date (YYYY-MM-DD)",
+                date.label
+            )));
         }
     }
     // Chronological, so the file reads like a timeline (stable for equal dates).
@@ -553,7 +572,8 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
                 .people
                 .iter()
                 .find(|o| {
-                    (!p.email.is_empty() && o.email == p.email) || (!p.name.is_empty() && o.name == p.name)
+                    (!p.email.is_empty() && o.email == p.email)
+                        || (!p.name.is_empty() && o.name == p.name)
                 })
                 .map(|o| o.extra.clone())
                 .unwrap_or_default();
@@ -738,8 +758,16 @@ mod tests {
     fn scan_finds_projects_groups_and_skips_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(root, "Platform/Auth/project.md", "---\ntitle: Auth\ntags: [sec]\n---\n");
-        write(root, "Platform/Auth/meetings/project.md", "nested projects are not scanned");
+        write(
+            root,
+            "Platform/Auth/project.md",
+            "---\ntitle: Auth\ntags: [sec]\n---\n",
+        );
+        write(
+            root,
+            "Platform/Auth/meetings/project.md",
+            "nested projects are not scanned",
+        );
         write(
             root,
             "Customer/ACME/project.md",
@@ -754,7 +782,10 @@ mod tests {
 
         let scan = store(root).scan().unwrap();
         let ids: Vec<_> = scan.projects.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["_Archive/Platform/Legacy", "Customer/ACME", "Platform/Auth"]);
+        assert_eq!(
+            ids,
+            vec!["_Archive/Platform/Legacy", "Customer/ACME", "Platform/Auth"]
+        );
         assert_eq!(scan.groups, vec!["Customer", "Empty Group", "Platform"]);
         assert_eq!(scan.issues.len(), 1);
         assert_eq!(scan.issues[0].path, "Broken");
@@ -803,7 +834,9 @@ mod tests {
         let p = s.update(&p.id, upd).unwrap();
         assert_eq!(p.id, "Customer/Big/Auth- Migration-");
         assert_eq!(p.group, "Customer/Big");
-        let text = std::fs::read_to_string(dir.path().join("Customer/Big/Auth- Migration-/project.md")).unwrap();
+        let text =
+            std::fs::read_to_string(dir.path().join("Customer/Big/Auth- Migration-/project.md"))
+                .unwrap();
         assert!(text.contains("monitor: true"), "{text}");
         assert!(text.contains("cssclasses"), "{text}");
         assert!(text.contains("# Auth Migration"));
@@ -874,8 +907,14 @@ mod tests {
         s.rename_group("Old", "Team/New").unwrap();
         let scan = s.scan().unwrap();
         let ids: Vec<_> = scan.projects.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["_Archive/Team/New/Y", "Other/Z", "Team/New/Sub/X"]);
-        assert_eq!(scan.groups, vec!["Other", "Team", "Team/New", "Team/New/Sub"]);
+        assert_eq!(
+            ids,
+            vec!["_Archive/Team/New/Y", "Other/Z", "Team/New/Sub/X"]
+        );
+        assert_eq!(
+            scan.groups,
+            vec!["Other", "Team", "Team/New", "Team/New/Sub"]
+        );
         assert!(!dir.path().join("_Archive/Old").exists());
         assert_eq!(s.unarchive("_Archive/Team/New/Y").unwrap().id, "Team/New/Y");
     }
@@ -890,7 +929,9 @@ mod tests {
         write(dir.path(), "Notes/readme.md", "# notes");
 
         assert!(matches!(
-            s.delete_group("Full").unwrap_err().downcast_ref::<StoreError>(),
+            s.delete_group("Full")
+                .unwrap_err()
+                .downcast_ref::<StoreError>(),
             Some(StoreError::Conflict(_))
         ));
         assert!(s.delete_group("Notes").is_err());
@@ -918,7 +959,10 @@ mod tests {
         assert!(s.create(bad).is_err());
         for (label, date) in [("", "2027-01-01"), ("prod", ""), ("prod", "2027-02-30")] {
             let mut bad = input("X", "");
-            bad.dates = vec![DateDto { label: label.into(), date: date.into() }];
+            bad.dates = vec![DateDto {
+                label: label.into(),
+                date: date.into(),
+            }];
             assert!(s.create(bad).is_err(), "{label} {date}");
         }
     }
@@ -929,9 +973,18 @@ mod tests {
         let s = store(dir.path());
         let mut new = input("X", "");
         new.dates = vec![
-            DateDto { label: "production".into(), date: "2027-03-01".into() },
-            DateDto { label: " ".into(), date: "".into() },
-            DateDto { label: "testing".into(), date: "2027-01-15".into() },
+            DateDto {
+                label: "production".into(),
+                date: "2027-03-01".into(),
+            },
+            DateDto {
+                label: " ".into(),
+                date: "".into(),
+            },
+            DateDto {
+                label: "testing".into(),
+                date: "2027-01-15".into(),
+            },
         ];
         let p = s.create(new).unwrap();
         let labels: Vec<_> = p.dates.iter().map(|d| d.label.as_str()).collect();

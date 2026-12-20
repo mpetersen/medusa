@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use axum::Json;
 use axum::Router;
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -90,10 +90,22 @@ async fn shutdown_signal() {
 
 pub fn router(state: Shared) -> Router {
     Router::new()
-        .route("/", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
-        .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
-        .route("/app.css", get(|| async { asset("text/css; charset=utf-8", APP_CSS) }))
-        .route("/favicon.svg", get(|| async { asset("image/svg+xml", FAVICON) }))
+        .route(
+            "/",
+            get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }),
+        )
+        .route(
+            "/app.js",
+            get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
+        )
+        .route(
+            "/app.css",
+            get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
+        )
+        .route(
+            "/favicon.svg",
+            get(|| async { asset("image/svg+xml", FAVICON) }),
+        )
         .route("/api/status", get(status))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/project", get(get_project).put(update_project))
@@ -129,26 +141,38 @@ async fn guard(State(state): State<Shared>, req: Request, next: Next) -> Respons
         format!("[::1]:{port}"),
     ];
     let headers = req.headers();
-    let host_ok = header_str(headers, header::HOST).is_some_and(|h| allowed_hosts.iter().any(|a| a == h));
+    let host_ok =
+        header_str(headers, header::HOST).is_some_and(|h| allowed_hosts.iter().any(|a| a == h));
     if !host_ok {
         return error(StatusCode::FORBIDDEN, "invalid Host header");
     }
     if req.method() != Method::GET && req.method() != Method::HEAD {
         let origin_ok = match header_str(headers, header::ORIGIN) {
             None => true,
-            Some(origin) => allowed_hosts.iter().any(|h| origin == format!("http://{h}")),
+            Some(origin) => allowed_hosts
+                .iter()
+                .any(|h| origin == format!("http://{h}")),
         };
         let json_ok = header_str(headers, header::CONTENT_TYPE)
             .is_some_and(|ct| ct.starts_with("application/json"));
         if !origin_ok || !json_ok {
-            return error(StatusCode::FORBIDDEN, "cross-origin or non-JSON request rejected");
+            return error(
+                StatusCode::FORBIDDEN,
+                "cross-origin or non-JSON request rejected",
+            );
         }
     }
     let mut response = next.run(req).await;
     let h = response.headers_mut();
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
@@ -229,7 +253,9 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
 
 async fn list_projects(State(state): State<Shared>) -> ApiResult<crate::store::Scan> {
     let store = store(&state).await?;
-    Ok(Json(tokio::task::spawn_blocking(move || store.scan()).await??))
+    Ok(Json(
+        tokio::task::spawn_blocking(move || store.scan()).await??,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -237,7 +263,10 @@ struct IdQuery {
     id: String,
 }
 
-async fn get_project(State(state): State<Shared>, Query(q): Query<IdQuery>) -> ApiResult<crate::store::Project> {
+async fn get_project(
+    State(state): State<Shared>,
+    Query(q): Query<IdQuery>,
+) -> ApiResult<crate::store::Project> {
     Ok(Json(store(&state).await?.load(&q.id)?))
 }
 
@@ -258,7 +287,10 @@ async fn update_project(
     Ok(Json(store(&state).await?.update(&q.id, input)?))
 }
 
-async fn archive_project(State(state): State<Shared>, Query(q): Query<IdQuery>) -> ApiResult<crate::store::Project> {
+async fn archive_project(
+    State(state): State<Shared>,
+    Query(q): Query<IdQuery>,
+) -> ApiResult<crate::store::Project> {
     let _guard = state.write_lock.lock().await;
     Ok(Json(store(&state).await?.archive(&q.id)?))
 }
@@ -276,7 +308,10 @@ struct GroupInput {
     path: String,
 }
 
-async fn create_group(State(state): State<Shared>, Json(input): Json<GroupInput>) -> ApiResult<serde_json::Value> {
+async fn create_group(
+    State(state): State<Shared>,
+    Json(input): Json<GroupInput>,
+) -> ApiResult<serde_json::Value> {
     let _guard = state.write_lock.lock().await;
     store(&state).await?.create_group(&input.path)?;
     Ok(Json(json!({ "ok": true })))
@@ -297,7 +332,10 @@ async fn rename_group(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_group(State(state): State<Shared>, Json(input): Json<GroupInput>) -> ApiResult<serde_json::Value> {
+async fn delete_group(
+    State(state): State<Shared>,
+    Json(input): Json<GroupInput>,
+) -> ApiResult<serde_json::Value> {
     let _guard = state.write_lock.lock().await;
     store(&state).await?.delete_group(&input.path)?;
     Ok(Json(json!({ "ok": true })))
@@ -314,14 +352,18 @@ struct SettingsResult {
     new_port: Option<u16>,
 }
 
-async fn put_settings(State(state): State<Shared>, Json(mut new): Json<Config>) -> ApiResult<SettingsResult> {
+async fn put_settings(
+    State(state): State<Shared>,
+    Json(mut new): Json<Config>,
+) -> ApiResult<SettingsResult> {
     let _guard = state.write_lock.lock().await;
     new.storage.root = new.storage.root.trim().to_string();
     new.storage.archive_folder = new.storage.archive_folder.trim().to_string();
     new.storage.ignore = clean_list(new.storage.ignore);
     new.roles.available = clean_list(new.roles.available);
     new.dates.labels = clean_list(new.dates.labels);
-    new.validate().map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
+    new.validate()
+        .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
 
     let old = state.config.read().await.clone();
     let port_changed = new.port != old.port;

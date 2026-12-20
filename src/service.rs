@@ -80,12 +80,20 @@ fn launchd_plist_path() -> Result<PathBuf> {
 }
 
 fn uid() -> Result<String> {
-    let out = Command::new("id").arg("-u").output().context("running id -u")?;
+    let out = Command::new("id")
+        .arg("-u")
+        .output()
+        .context("running id -u")?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn systemd_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
+    format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    )
 }
 
 pub fn systemd_unit(home: &MedusaHome) -> String {
@@ -171,9 +179,10 @@ pub fn install(home: &MedusaHome, autostart: bool) -> Result<()> {
             run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
             set_autostart(home, autostart)
         }
-        Manager::Launchd => {
-            write_atomic(&launchd_plist_path()?, launchd_plist(home, autostart).as_bytes())
-        }
+        Manager::Launchd => write_atomic(
+            &launchd_plist_path()?,
+            launchd_plist(home, autostart).as_bytes(),
+        ),
         Manager::None => Ok(()),
     }
 }
@@ -190,7 +199,10 @@ pub fn set_autostart(home: &MedusaHome, enabled: bool) -> Result<()> {
             run(Command::new("systemctl").args(["--user", action, SYSTEMD_UNIT]))
         }
         // The loaded job is unaffected; the new value applies on next login.
-        Manager::Launchd => write_atomic(&launchd_plist_path()?, launchd_plist(home, enabled).as_bytes()),
+        Manager::Launchd => write_atomic(
+            &launchd_plist_path()?,
+            launchd_plist(home, enabled).as_bytes(),
+        ),
         Manager::None => {
             if enabled {
                 bail!("auto-launch is not supported on this system (no systemd user session)")
@@ -224,7 +236,11 @@ pub fn remove() -> Result<()> {
 
 /// Reads the pid of a running Medusa server, if any.
 pub fn running_pid(home: &MedusaHome) -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(home.pid_file()).ok()?.trim().parse().ok()?;
+    let pid: u32 = std::fs::read_to_string(home.pid_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
     process_alive(pid).then_some(pid)
 }
 
@@ -247,7 +263,11 @@ pub fn start(home: &MedusaHome) -> Result<()> {
             let target = format!("{domain}/{LAUNCHD_LABEL}");
             if !succeeds(Command::new("launchctl").args(["print", &target])) {
                 let plist = launchd_plist_path()?;
-                run(Command::new("launchctl").args(["bootstrap", &domain, &plist.display().to_string()]))?;
+                run(Command::new("launchctl").args([
+                    "bootstrap",
+                    &domain,
+                    &plist.display().to_string(),
+                ]))?;
             }
             run(Command::new("launchctl").args(["kickstart", &target]))?;
         }
@@ -323,10 +343,10 @@ pub fn path_link() -> Result<PathBuf> {
 /// Creates `~/.local/bin/medusa` pointing to the installed binary (if free).
 pub fn create_path_link(home: &MedusaHome) -> Result<Option<PathBuf>> {
     let link = path_link()?;
-    if let Ok(target) = std::fs::read_link(&link) {
-        if target == home.binary() {
-            return Ok(Some(link));
-        }
+    if let Ok(target) = std::fs::read_link(&link)
+        && target == home.binary()
+    {
+        return Ok(Some(link));
     }
     if link.symlink_metadata().is_ok() {
         return Ok(None); // Something else lives there; leave it alone.
