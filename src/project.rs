@@ -41,6 +41,17 @@ pub struct Link {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// A dated milestone, e.g. `{ label: production, date: 2027-03-01 }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectDate {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, deserialize_with = "de_scalar_string")]
+    pub date: String,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
 /// Front matter of `project.md`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrontMatter {
@@ -54,6 +65,8 @@ pub struct FrontMatter {
     pub people: Vec<Person>,
     #[serde(default, deserialize_with = "de_null_vec", skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
+    #[serde(default, deserialize_with = "de_null_vec", skip_serializing_if = "Vec::is_empty")]
+    pub dates: Vec<ProjectDate>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -66,6 +79,7 @@ impl Default for FrontMatter {
             tags: Vec::new(),
             people: Vec::new(),
             links: Vec::new(),
+            dates: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -92,6 +106,39 @@ fn de_tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
         Some(_) => Vec::new(),
     };
     Ok(normalize_tags(raw))
+}
+
+/// Accepts any scalar (string, number, null) as a string.
+fn de_scalar_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::String(s)) => s,
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    })
+}
+
+/// Checks a `YYYY-MM-DD` calendar date.
+pub fn is_valid_date(date: &str) -> bool {
+    let parts: Vec<&str> = date.split('-').collect();
+    let [y, m, d] = parts.as_slice() else {
+        return false;
+    };
+    if y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return false;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (y.parse::<u32>(), m.parse::<u32>(), d.parse::<u32>()) else {
+        return false;
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&d)
 }
 
 fn de_null_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
@@ -228,6 +275,10 @@ links:
     url: https://example.atlassian.net/browse/AUTH-1
     kind: jira
     monitor: true
+dates:
+  - label: production
+    date: 2027-03-01
+    note: after freeze
 checkin:
   interval: weekly
 aliases: [auth]
@@ -249,6 +300,9 @@ Move all services to Okta.
         assert_eq!(doc.front.people[0].role, "architect");
         assert!(doc.front.people[0].extra.contains_key("slack"));
         assert!(doc.front.links[0].extra.contains_key("monitor"));
+        assert_eq!(doc.front.dates[0].label, "production");
+        assert_eq!(doc.front.dates[0].date, "2027-03-01");
+        assert!(doc.front.dates[0].extra.contains_key("note"));
         assert!(doc.front.extra.contains_key("checkin"));
         assert!(doc.front.extra.contains_key("aliases"));
         assert_eq!(doc.description, "Move all services to Okta.\n\n## Notes\n- one");
@@ -296,6 +350,16 @@ Move all services to Okta.
         let doc = ProjectDoc::parse("---\r\ntitle: X\r\n---\r\n\r\n# X\r\nBody").unwrap();
         assert_eq!(doc.front.title, "X");
         assert_eq!(doc.description, "Body");
+    }
+
+    #[test]
+    fn dates() {
+        assert!(is_valid_date("2027-03-01"));
+        assert!(is_valid_date("2028-02-29"));
+        assert!(!is_valid_date("2027-02-29"));
+        assert!(!is_valid_date("2027-13-01"));
+        assert!(!is_valid_date("2027-3-1"));
+        assert!(!is_valid_date("soon"));
     }
 
     #[test]

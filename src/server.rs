@@ -204,6 +204,7 @@ struct Status {
     port: u16,
     autostart_supported: bool,
     roles: Vec<String>,
+    date_labels: Vec<String>,
     statuses: &'static [&'static str],
 }
 
@@ -219,6 +220,7 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
         port: state.port.load(Ordering::SeqCst),
         autostart_supported: service::manager() != service::Manager::None,
         roles: config.roles.available.clone(),
+        date_labels: config.dates.labels.clone(),
         statuses: STATUSES,
     })
 }
@@ -295,6 +297,7 @@ async fn put_settings(State(state): State<Shared>, Json(mut new): Json<Config>) 
     new.storage.archive_folder = new.storage.archive_folder.trim().to_string();
     new.storage.ignore = clean_list(new.storage.ignore);
     new.roles.available = clean_list(new.roles.available);
+    new.dates.labels = clean_list(new.dates.labels);
     new.validate().map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
 
     let old = state.config.read().await.clone();

@@ -9,13 +9,15 @@
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="#/"><img src="/favicon.svg" alt=""> Medusa</a>
+    <div class="topbar-inner">
+    <a class="brand" href="#/"><img src="/favicon.svg" alt=""> <span class="brand-name">Medusa</span></a>
     <nav>
       <a href="#/" data-nav="projects">Projects</a>
       <a href="#/archive" data-nav="archive">Archive</a>
       <a href="#/settings" data-nav="settings">Settings</a>
     </nav>
-    <a class="button primary" href="#/new">+ New project</a>
+    <button class="button primary" id="new-project" type="button" title="New project">+<span class="new-label"> New project</span></button>
+    </div>
   </header>
   <div id="toast" class="toast hidden" role="status"></div>
   <main id="app"><p class="muted">Loading…</p></main>

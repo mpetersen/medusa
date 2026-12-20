@@ -114,17 +114,94 @@ function inline(text) {
   return nodes;
 }
 
+const statusLabel = (s) => s.replace(/-/g, " ");
+
 function statusBadge(status) {
-  return h("span", { class: `badge status-${status}` }, status);
+  return h("span", { class: `badge status status-${status}` }, statusLabel(status));
 }
 
 function tagChips(tags, onClick) {
   return tags.map((t) =>
     onClick
-      ? h("button", { class: "tag", type: "button", onclick: () => onClick(t) }, `#${t}`)
+      ? h("button", { class: "tag", type: "button", title: `Filter by #${t}`, onclick: () => onClick(t) }, `#${t}`)
       : h("span", { class: "tag" }, `#${t}`),
   );
 }
+
+function hostOf(url) {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
+
+function initials(name) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return (parts.length > 1 ? parts[0][0] + parts[parts.length - 1][0] : (parts[0] || "?").slice(0, 2)).toUpperCase();
+}
+
+/**
+ * Calls `fn` when the pointer is pressed outside `el`. Editors commit on this
+ * as well as on focus loss: focus events are not reliable in every situation
+ * (e.g. an unfocused browser window moves focus without firing blur).
+ * Returns a function that removes the listener.
+ */
+function onPointerOutside(el, fn) {
+  const handler = (e) => {
+    if (el.isConnected && !el.contains(e.target)) fn();
+  };
+  document.addEventListener("pointerdown", handler, true);
+  return () => document.removeEventListener("pointerdown", handler, true);
+}
+
+/** Grows a textarea with its content. */
+function autosize(ta) {
+  const fit = () => {
+    ta.style.height = "auto";
+    ta.style.height = `${ta.scrollHeight + 2}px`;
+  };
+  ta.addEventListener("input", fit);
+  requestAnimationFrame(fit);
+  return ta;
+}
+
+// --- Dates ----------------------------------------------------------------
+
+function daysUntil(iso) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const t = new Date();
+  return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(t.getFullYear(), t.getMonth(), t.getDate())) / 86400000);
+}
+
+function formatDate(iso) {
+  const [y, m, d] = iso.split("-").map(Number);
+  if (!y || !m || !d) return iso;
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+function relativeDate(iso) {
+  const n = daysUntil(iso);
+  if (Number.isNaN(n)) return "";
+  if (n === 0) return "today";
+  if (n === 1) return "tomorrow";
+  if (n === -1) return "yesterday";
+  const a = Math.abs(n);
+  const span = a < 14 ? `${a} days` : a < 60 ? `${Math.round(a / 7)} weeks` : a < 730 ? `${Math.round(a / 30.4)} months` : `${Math.round(a / 365)} years`;
+  return n > 0 ? `in ${span}` : `${span} ago`;
+}
+
+/** The next date that is today or later. */
+function nextDate(p) {
+  return p.dates
+    .filter((d) => daysUntil(d.date) >= 0)
+    .sort((a, b) => a.date.localeCompare(b.date))[0];
+}
+
+const dateTone = (iso) => {
+  const n = daysUntil(iso);
+  return n < 0 ? "past" : n <= 7 ? "soon" : "later";
+};
 
 // ---------------------------------------------------------------------------
 // State and routing
@@ -134,6 +211,7 @@ const state = {
   status: null,
   scan: null,
   filter: { text: "", tags: new Set(), group: "", status: "" },
+  view: "",
 };
 
 async function loadStatus() {
@@ -147,9 +225,24 @@ async function loadScan() {
   return state.scan;
 }
 
+/** All active group names, including implicit parents of project groups. */
+function groupNames(scan) {
+  const set = new Set(scan.groups);
+  for (const p of scan.projects) {
+    if (p.archived) continue;
+    let g = p.group;
+    while (g) {
+      set.add(g);
+      g = g.includes("/") ? g.slice(0, g.lastIndexOf("/")) : "";
+    }
+  }
+  return [...set].sort((a, b) => a.localeCompare(b));
+}
+
 const app = () => document.getElementById("app");
 
 function setView(nav, ...nodes) {
+  state.view = nav;
   for (const a of document.querySelectorAll("[data-nav]")) {
     a.classList.toggle("active", a.dataset.nav === nav);
   }
@@ -175,9 +268,12 @@ async function route() {
       case "settings":
         return await viewSettings();
       case "new":
-        return await viewEdit(null, params.get("group") || "");
+        // Old bookmark: show the list and open the dialog on top.
+        history.replaceState(null, "", "#/");
+        await viewProjects();
+        return openNewProject(params.get("group") || "");
       case "project":
-        return parts[2] === "edit" ? await viewEdit(parts[1]) : await viewProject(parts[1]);
+        return await viewProject(parts[1]);
       default:
         setView("", h("p", {}, "Not found."));
     }
@@ -187,7 +283,72 @@ async function route() {
 }
 
 window.addEventListener("hashchange", route);
-window.addEventListener("DOMContentLoaded", route);
+window.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("new-project").addEventListener("click", () =>
+    openNewProject(state.view === "projects" && !location.hash.startsWith("#/project/") ? state.filter.group : ""),
+  );
+  route();
+});
+
+// ---------------------------------------------------------------------------
+// New project dialog
+// ---------------------------------------------------------------------------
+
+async function openNewProject(group = "") {
+  if (!state.status?.configured) return;
+  const scan = state.scan || (await loadScan().catch(() => ({ groups: [], projects: [] })));
+  const title = h("input", { type: "text", required: true, placeholder: "What are you working on?" });
+  const groupInput = h("input", { type: "text", value: group, list: "new-project-groups", placeholder: "No group" });
+  // Toasts render below the modal dialog, so errors are shown inside it.
+  const error = h("p", { class: "notice error small hidden", role: "alert" });
+  const dialog = h(
+    "dialog",
+    { class: "dialog" },
+    h(
+      "form",
+      {
+        class: "form",
+        onsubmit: async (e) => {
+          e.preventDefault();
+          try {
+            const saved = await api("POST", "/api/projects", { title: title.value, group: groupInput.value });
+            dialog.close();
+            toast("Project created");
+            location.hash = projectHref(saved.id);
+          } catch (err) {
+            error.textContent = err.message;
+            error.classList.remove("hidden");
+          }
+        },
+      },
+      h("h2", {}, "New project"),
+      error,
+      h("label", {}, "Title", title),
+      h(
+        "label",
+        {},
+        "Group",
+        groupInput,
+        h("small", {}, "Optional. Use / for nesting, e.g. Platform/Identity."),
+      ),
+      h("datalist", { id: "new-project-groups" }, groupNames(scan).map((g) => h("option", { value: g }))),
+      h("p", { class: "muted small" }, "Everything else can be filled in on the project page."),
+      h(
+        "div",
+        { class: "actions end" },
+        h("button", { type: "button", class: "button", onclick: () => dialog.close() }, "Cancel"),
+        h("button", { type: "submit", class: "button primary" }, "Create project"),
+      ),
+    ),
+  );
+  dialog.addEventListener("close", () => dialog.remove());
+  dialog.addEventListener("click", (e) => {
+    if (e.target === dialog) dialog.close(); // backdrop
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  title.focus();
+}
 
 // ---------------------------------------------------------------------------
 // Projects list
@@ -198,7 +359,14 @@ function matchesFilter(p, f) {
   if (f.status && p.status !== f.status) return false;
   for (const t of f.tags) if (!p.tags.includes(t)) return false;
   if (f.text) {
-    const hay = [p.title, p.group, p.description, ...p.tags, ...p.people.map((x) => `${x.name} ${x.email} ${x.role}`)]
+    const hay = [
+      p.title,
+      p.group,
+      p.description,
+      ...p.tags,
+      ...p.people.map((x) => `${x.name} ${x.email} ${x.role}`),
+      ...p.dates.map((d) => d.label),
+    ]
       .join(" ")
       .toLowerCase();
     for (const word of f.text.toLowerCase().split(/\s+/).filter(Boolean)) {
@@ -222,25 +390,19 @@ async function viewProjects() {
   const scan = await loadScan();
   const active = scan.projects.filter((p) => !p.archived);
   const f = state.filter;
+  const groups = groupNames(scan);
+  if (f.group && !groups.includes(f.group)) f.group = "";
 
   const sidebar = h("aside", { class: "sidebar" });
   const content = h("section", { class: "content" });
 
-  const groupSet = new Set(scan.groups);
-  for (const p of active) {
-    let g = p.group;
-    while (g) {
-      groupSet.add(g);
-      g = g.includes("/") ? g.slice(0, g.lastIndexOf("/")) : "";
-    }
-  }
-  const groups = [...groupSet].sort((a, b) => a.localeCompare(b));
   const tagCounts = new Map();
   for (const p of active) for (const t of p.tags) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
 
   const searchBox = h("input", {
     type: "search",
-    placeholder: "Search title, description, people, tags…",
+    class: "search",
+    placeholder: "Search projects, people, tags…",
     value: f.text,
     oninput: (e) => {
       f.text = e.target.value;
@@ -256,41 +418,46 @@ async function viewProjects() {
       },
     },
     h("option", { value: "" }, "Any status"),
-    state.status.statuses.map((s) => h("option", { value: s, selected: f.status === s }, s)),
+    state.status.statuses.map((s) => h("option", { value: s, selected: f.status === s }, statusLabel(s))),
   );
 
   function renderSidebar() {
     const count = (g) => active.filter((p) => !g || p.group === g || p.group.startsWith(g + "/")).length;
     sidebar.replaceChildren(
-      h("h3", {}, "Groups"),
-      h(
-        "ul",
-        { class: "groups" },
-        h("li", {}, groupButton("", "All projects", count(""))),
-        groups.map((g) => {
-          const depth = g.split("/").length - 1;
-          return h("li", { class: `depth-${Math.min(depth, 5)}` }, groupButton(g, g.split("/").pop(), count(g)));
-        }),
-      ),
-      h("button", { class: "link-button", type: "button", onclick: newGroup }, "+ New group"),
-      tagCounts.size ? h("h3", {}, "Tags") : null,
       h(
         "div",
-        { class: "tags" },
-        [...tagCounts.entries()]
-          .sort((a, b) => a[0].localeCompare(b[0]))
-          .map(([t, n]) =>
-            h(
-              "button",
-              {
-                type: "button",
-                class: `tag ${f.tags.has(t) ? "selected" : ""}`,
-                onclick: () => toggleTag(t),
-              },
-              `#${t} `,
-              h("span", { class: "muted" }, n),
-            ),
-          ),
+        { class: "panel sidebar-panel" },
+        h("h3", {}, "Groups"),
+        h(
+          "ul",
+          { class: "groups" },
+          h("li", {}, groupButton("", "All projects", count(""))),
+          groups.map((g) => {
+            const depth = g.split("/").length - 1;
+            return h("li", { class: `depth-${Math.min(depth, 6)}` }, groupButton(g, g.split("/").pop(), count(g)));
+          }),
+        ),
+        h("button", { class: "link-button", type: "button", onclick: newGroup }, "+ New group"),
+        // replaceChildren (unlike h) would render null as the text "null".
+        ...(tagCounts.size
+          ? [
+              h("h3", {}, "Tags"),
+              h(
+                "div",
+                { class: "tags" },
+                [...tagCounts.entries()]
+                  .sort((a, b) => a[0].localeCompare(b[0]))
+                  .map(([t, n]) =>
+                    h(
+                      "button",
+                      { type: "button", class: `tag ${f.tags.has(t) ? "selected" : ""}`, onclick: () => toggleTag(t) },
+                      `#${t}`,
+                      h("span", { class: "tag-count" }, n),
+                    ),
+                  ),
+              ),
+            ]
+          : []),
       ),
     );
   }
@@ -308,7 +475,7 @@ async function viewProjects() {
           renderList();
         },
       },
-      label,
+      h("span", { class: "group-name" }, label),
       h("span", { class: "count" }, n),
     );
   }
@@ -335,7 +502,7 @@ async function viewProjects() {
             h(
               "section",
               { class: "group-section" },
-              h("h2", {}, g || "Ungrouped", " ", h("span", { class: "muted" }, ps.length)),
+              h("h2", { class: "section-title" }, h("span", { class: "section-name" }, g || "Ungrouped"), h("span", { class: "pill-count" }, ps.length)),
               h("div", { class: "cards" }, ps.map((p) => projectCard(p, toggleTag))),
             ),
           )
@@ -343,8 +510,10 @@ async function viewProjects() {
             h(
               "div",
               { class: "empty" },
-              active.length ? "No projects match the current filter." : "No projects yet. ",
-              active.length ? null : h("a", { href: "#/new" }, "Create your first project"),
+              active.length ? "No projects match the current filter." : "No projects yet.",
+              active.length
+                ? null
+                : h("div", {}, h("button", { type: "button", class: "button primary", onclick: () => openNewProject(f.group) }, "Create your first project")),
             ),
           ]),
     );
@@ -352,32 +521,51 @@ async function viewProjects() {
 
   renderSidebar();
   renderList();
-  content.append(
-    issuesNotice(scan) || "",
-    h("div", { class: "filters" }, searchBox, statusSelect),
-    list,
-  );
+  content.append(issuesNotice(scan) || "", h("div", { class: "filters" }, searchBox, statusSelect), list);
   setView("projects", h("div", { class: "layout" }, sidebar, content));
   searchBox.focus();
 }
 
-function projectCard(p, onTag) {
+/**
+ * A project card. The title link is stretched over the whole card (see CSS),
+ * so clicking anywhere opens the project, while tags and links stay clickable.
+ */
+function projectCard(p, onTag, { showGroup = false } = {}) {
+  const next = nextDate(p);
+  const desc = p.description
+    .replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, "")
+    .replace(/[#*`>\[\]]/g, "")
+    .trim();
   return h(
     "article",
     { class: "card" },
-    h("div", { class: "card-head" }, h("a", { href: projectHref(p.id), class: "card-title" }, p.title), statusBadge(p.status)),
-    p.description ? h("p", { class: "card-desc" }, p.description.replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, "").replace(/[#*`>\[\]]/g, "").slice(0, 160)) : null,
-    h("div", { class: "card-meta" }, tagChips(p.tags, onTag)),
-    p.links.length || p.people.length
+    h(
+      "div",
+      { class: "card-head" },
+      h("a", { href: projectHref(p.id), class: "card-title", title: p.title }, h("span", {}, p.title)),
+      statusBadge(p.status),
+    ),
+    showGroup && p.group ? h("div", { class: "card-group" }, p.group) : null,
+    desc ? h("p", { class: "card-desc" }, desc.slice(0, 240)) : null,
+    p.tags.length ? h("div", { class: "card-tags" }, tagChips(p.tags, onTag)) : null,
+    next || p.links.length || p.people.length
       ? h(
           "div",
           { class: "card-foot" },
+          next
+            ? h(
+                "span",
+                { class: `date-chip ${dateTone(next.date)}`, title: `${next.label}: ${formatDate(next.date)}` },
+                h("span", { class: "date-chip-label" }, next.label),
+                ` ${relativeDate(next.date)}`,
+              )
+            : h("span"),
           h(
             "span",
             { class: "card-links" },
-            p.links.slice(0, 6).map((l) => externalLink(l.url, KIND_ICONS[l.kind] || "🔗", "icon-link")),
+            p.links.slice(0, 5).map((l) => externalLink(l.url, KIND_ICONS[l.kind] || "🔗", "icon-link")),
+            p.people.length ? h("span", { class: "people-count", title: p.people.map((x) => x.name || x.email).join(", ") }, `👤 ${p.people.length}`) : null,
           ),
-          p.people.length ? h("span", { class: "muted" }, `${p.people.length} 👤`) : null,
         )
       : null,
   );
@@ -405,21 +593,26 @@ async function viewArchive() {
   const list = h("div", { class: "cards" });
   const search = h("input", {
     type: "search",
+    class: "search",
     placeholder: "Search archived projects…",
     oninput: () => render(),
   });
   function render() {
     const f = { text: search.value, tags: new Set(), group: "", status: "" };
     const shown = archived.filter((p) => matchesFilter(p, f));
-    list.replaceChildren(...(shown.length ? shown.map((p) => projectCard(p)) : [h("div", { class: "empty" }, "No archived projects.")]));
+    list.replaceChildren(
+      ...(shown.length
+        ? shown.map((p) => projectCard(p, null, { showGroup: true }))
+        : [h("div", { class: "empty" }, "No archived projects.")]),
+    );
   }
   render();
   setView(
     "archive",
     h(
       "section",
-      { class: "content narrow" },
-      h("h1", {}, "Archive"),
+      { class: "content page" },
+      h("h1", { class: "page-title" }, "Archive"),
       h("p", { class: "muted" }, "Archived projects are not monitored and are hidden from the project list."),
       h("div", { class: "filters" }, search),
       list,
@@ -428,235 +621,597 @@ async function viewArchive() {
 }
 
 // ---------------------------------------------------------------------------
-// Project detail
+// Project detail (every field is edited in place)
 // ---------------------------------------------------------------------------
 
 async function viewProject(id) {
-  const p = await api("GET", `/api/project?id=${enc(id)}`);
-  const root = state.status.root;
-  const obsidianUrl = `obsidian://open?path=${enc(`${root}/${p.id}/project.md`)}`;
+  let p = await api("GET", `/api/project?id=${enc(id)}`);
+  const st = state.status;
+  const readOnly = p.archived;
 
-  const archiveButton = h(
-    "button",
-    {
-      type: "button",
-      class: "button",
-      onclick: async () => {
-        const action = p.archived ? "unarchive" : "archive";
-        if (!p.archived && !confirm(`Archive "${p.title}"? It will be moved to the archive folder.`)) return;
-        try {
-          const moved = await api("POST", `/api/project/${action}?id=${enc(p.id)}`, {});
-          toast(p.archived ? "Project restored" : "Project archived");
-          location.hash = projectHref(moved.id);
-        } catch (e) {
-          toast(e.message, "error");
-        }
-      },
-    },
-    p.archived ? "Unarchive" : "Archive",
-  );
+  // Saving: the local copy `p` is the truth while editing. Every change sends
+  // the full set of editable fields; saves run one after another. The server's
+  // normalized answer is applied (re-render) only once nothing is being edited.
+  let currentId = p.id;
+  let openEditors = 0;
+  let inflight = 0;
+  let pending = null;
+  let chain = Promise.resolve();
+  const saveState = h("span", { class: "save-state" });
 
-  const linksByKind = LINK_KINDS.map((k) => [k, p.links.filter((l) => (l.kind || "other") === k || (k === "other" && !LINK_KINDS.includes(l.kind)))]);
-
-  setView(
-    p.archived ? "archive" : "projects",
-    h(
-      "section",
-      { class: "content narrow" },
-      h(
-        "div",
-        { class: "breadcrumb" },
-        h("a", { href: p.archived ? "#/archive" : "#/" }, p.archived ? "Archive" : "Projects"),
-        p.group ? ` / ${p.group}` : "",
-      ),
-      h(
-        "div",
-        { class: "title-row" },
-        h("h1", {}, p.title),
-        statusBadge(p.status),
-        p.archived ? h("span", { class: "badge archived" }, "archived") : null,
-      ),
-      h("div", { class: "card-meta" }, tagChips(p.tags)),
-      h(
-        "div",
-        { class: "actions" },
-        p.archived ? null : h("a", { class: "button primary", href: `${projectHref(p.id)}/edit` }, "Edit"),
-        archiveButton,
-        h("a", { class: "button", href: obsidianUrl }, "Open in Obsidian"),
-      ),
-      h("h2", {}, "Description"),
-      p.description ? renderMarkdown(p.description) : h("p", { class: "muted" }, "No description."),
-      h("h2", {}, "Links"),
-      p.links.length
-        ? h(
-            "div",
-            { class: "link-groups" },
-            linksByKind
-              .filter(([, ls]) => ls.length)
-              .map(([k, ls]) =>
-                h(
-                  "div",
-                  { class: "link-group" },
-                  h("h3", {}, `${KIND_ICONS[k]} ${k}`),
-                  h("ul", {}, ls.map((l) => h("li", {}, externalLink(l.url, l.title || l.url)))),
-                ),
-              ),
-          )
-        : h("p", { class: "muted" }, "No links."),
-      h("h2", {}, "People"),
-      p.people.length
-        ? h(
-            "table",
-            { class: "people" },
-            h("tbody", {}, p.people.map((x) =>
-              h(
-                "tr",
-                {},
-                h("td", {}, x.name),
-                h("td", {}, x.role ? h("span", { class: "badge" }, x.role) : ""),
-                h("td", {}, x.email ? h("a", { href: `mailto:${x.email}` }, x.email) : ""),
-              ),
-            )),
-          )
-        : h("p", { class: "muted" }, "No people assigned."),
-      h("p", { class: "muted path" }, `${root}/${p.id}/project.md`),
-    ),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Create / edit
-// ---------------------------------------------------------------------------
-
-async function viewEdit(id, group) {
-  const [scan, project] = await Promise.all([
-    loadScan(),
-    id ? api("GET", `/api/project?id=${enc(id)}`) : Promise.resolve(null),
-  ]);
-  const p = project || { title: "", group, status: "active", tags: [], people: [], links: [], description: "" };
-  const roles = state.status.roles;
-
-  const groupsList = h(
-    "datalist",
-    { id: "groups-list" },
-    [...new Set([...scan.groups, ...scan.projects.filter((x) => !x.archived).map((x) => x.group).filter(Boolean)])]
-      .sort()
-      .map((g) => h("option", { value: g })),
-  );
-  const title = h("input", { type: "text", required: true, value: p.title, placeholder: "Project title" });
-  const groupInput = h("input", { type: "text", value: p.group, list: "groups-list", placeholder: "e.g. Platform/Identity (optional)" });
-  const status = h("select", {}, state.status.statuses.map((s) => h("option", { value: s, selected: s === p.status }, s)));
-  const tags = h("input", { type: "text", value: p.tags.join(", "), placeholder: "security, platform" });
-  const description = h("textarea", { rows: 10, placeholder: "Markdown is supported." });
-  description.value = p.description;
-
-  const linkRows = h("tbody");
-  const addLink = (l = { title: "", url: "", kind: "" }) =>
-    linkRows.append(
-      h(
-        "tr",
-        {},
-        h("td", {}, h("input", { type: "text", value: l.title, placeholder: "Title", "data-field": "title" })),
-        h("td", {}, h("input", { type: "url", value: l.url, placeholder: "https://…", "data-field": "url" })),
-        h(
-          "td",
-          {},
-          h(
-            "select",
-            { "data-field": "kind" },
-            h("option", { value: "" }, "auto"),
-            LINK_KINDS.map((k) => h("option", { value: k, selected: l.kind === k }, k)),
-          ),
-        ),
-        h("td", {}, removeButton()),
-      ),
-    );
-  p.links.forEach(addLink);
-
-  const peopleRows = h("tbody");
-  const addPerson = (x = { name: "", email: "", role: "" }) => {
-    const roleOptions = [...new Set([...roles, ...(x.role ? [x.role] : [])])];
-    peopleRows.append(
-      h(
-        "tr",
-        {},
-        h("td", {}, h("input", { type: "text", value: x.name, placeholder: "Name", "data-field": "name" })),
-        h("td", {}, h("input", { type: "email", value: x.email, placeholder: "Email", "data-field": "email" })),
-        h(
-          "td",
-          {},
-          h(
-            "select",
-            { "data-field": "role" },
-            h("option", { value: "" }, "—"),
-            roleOptions.map((r) => h("option", { value: r, selected: x.role === r }, r)),
-          ),
-        ),
-        h("td", {}, removeButton()),
-      ),
-    );
-  };
-  p.people.forEach(addPerson);
-
-  function removeButton() {
-    return h("button", { type: "button", class: "link-button", title: "Remove", onclick: (e) => e.target.closest("tr").remove() }, "✕");
+  function input() {
+    return {
+      title: p.title,
+      group: p.group,
+      status: p.status,
+      tags: p.tags,
+      description: p.description,
+      links: p.links.map(({ title, url, kind }) => ({ title, url, kind })),
+      people: p.people.map(({ name, email, role }) => ({ name, email, role })),
+      dates: p.dates.map(({ label, date }) => ({ label, date })),
+    };
   }
 
-  const rows = (tbody) =>
-    [...tbody.querySelectorAll("tr")].map((tr) =>
-      Object.fromEntries([...tr.querySelectorAll("[data-field]")].map((el) => [el.dataset.field, el.value])),
-    );
-
-  const form = h(
-    "form",
-    {
-      class: "edit-form",
-      onsubmit: async (e) => {
-        e.preventDefault();
-        const input = {
-          title: title.value,
-          group: groupInput.value,
-          status: status.value,
-          tags: tags.value.split(/[,\s]+/).filter(Boolean),
-          description: description.value,
-          links: rows(linkRows),
-          people: rows(peopleRows),
-        };
-        try {
-          const saved = id
-            ? await api("PUT", `/api/project?id=${enc(id)}`, input)
-            : await api("POST", "/api/projects", input);
-          toast(id ? "Project saved" : "Project created");
-          location.hash = projectHref(saved.id);
-        } catch (err) {
-          toast(err.message, "error");
+  function save() {
+    const body = input();
+    inflight++;
+    saveState.textContent = "Saving…";
+    saveState.className = "save-state busy";
+    chain = chain.then(async () => {
+      try {
+        const saved = await api("PUT", `/api/project?id=${enc(currentId)}`, body);
+        if (saved.id !== currentId) {
+          currentId = saved.id;
+          history.replaceState(null, "", projectHref(saved.id));
         }
-      },
-    },
-    groupsList,
-    h("label", {}, "Title", title),
-    h("div", { class: "row" }, h("label", {}, "Group", groupInput), h("label", {}, "Status", status)),
-    h("label", {}, "Tags", tags),
-    h("label", {}, "Description", description),
-    h("h2", {}, "Links"),
-    h("table", { class: "edit-table" }, linkRows),
-    h("button", { type: "button", class: "link-button", onclick: () => addLink() }, "+ Add link"),
-    h("h2", {}, "People"),
-    h("table", { class: "edit-table" }, peopleRows),
-    h("button", { type: "button", class: "link-button", onclick: () => addPerson() }, "+ Add person"),
-    h(
-      "div",
-      { class: "actions" },
-      h("button", { type: "submit", class: "button primary" }, id ? "Save" : "Create project"),
-      h("a", { class: "button", href: id ? projectHref(id) : "#/" }, "Cancel"),
-    ),
-  );
+        pending = saved;
+        saveState.textContent = "Saved";
+        saveState.className = "save-state done";
+      } catch (e) {
+        toast(`Not saved: ${e.message}`, "error");
+        saveState.textContent = "";
+        pending = await api("GET", `/api/project?id=${enc(currentId)}`).catch(() => null);
+      } finally {
+        inflight--;
+        settle();
+      }
+    });
+  }
 
-  setView(
-    "projects",
-    h("section", { class: "content narrow" }, h("h1", {}, id ? `Edit ${p.title}` : "New project"), form),
-  );
-  title.focus();
+  function settle() {
+    if (openEditors || inflight || !pending) return;
+    p = pending;
+    pending = null;
+    render();
+  }
+
+  /** Wraps a value that turns into an editor when clicked (links and buttons inside still work). */
+  function editable(tag, cls, renderView, renderEditor) {
+    const wrap = h(tag, { class: `editable ${cls}` });
+    const show = () => {
+      wrap.classList.remove("editing");
+      if (!readOnly) wrap.tabIndex = 0;
+      wrap.replaceChildren(...[renderView()].flat(Infinity).filter((n) => n !== null && n !== undefined));
+    };
+    wrap.open = () => {
+      if (readOnly || wrap.classList.contains("editing")) return;
+      openEditors++;
+      wrap.classList.add("editing");
+      wrap.removeAttribute("tabindex");
+      let closed = false;
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        openEditors--;
+        show();
+        settle();
+      };
+      wrap.replaceChildren(renderEditor(close));
+      const first = wrap.querySelector("input, textarea, select");
+      if (first) {
+        first.focus();
+        if (first.setSelectionRange && first.type !== "email" && first.type !== "url" && first.type !== "date") {
+          first.setSelectionRange(first.value.length, first.value.length);
+        }
+      }
+    };
+    if (!readOnly) {
+      wrap.addEventListener("click", (e) => {
+        if (!wrap.classList.contains("editing") && !e.target.closest("a, button, select")) wrap.open();
+      });
+      wrap.addEventListener("keydown", (e) => {
+        if (e.target === wrap && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          wrap.open();
+        }
+      });
+    }
+    show();
+    return wrap;
+  }
+
+  /**
+   * An editor box: commits when focus leaves it or on Enter (Ctrl/⌘+Enter in
+   * multi-line fields unless `enterCommits`), cancels on Escape. `commit`
+   * may return false to keep the editor open (invalid input).
+   */
+  function editorBox(fields, { commit, cancel, enterCommits = false, hint = null }) {
+    const box = h("div", { class: "editor" }, h("div", { class: "editor-fields" }, fields), hint ? h("div", { class: "editor-hint" }, hint) : null);
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      if (ok && commit() === false) return;
+      done = true;
+      stopOutside();
+      if (!ok) cancel();
+    };
+    box.addEventListener("focusout", (e) => {
+      if (e.relatedTarget && !box.contains(e.relatedTarget)) finish(true);
+    });
+    const stopOutside = onPointerOutside(box, () => finish(true));
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(false);
+      } else if (e.key === "Enter" && (enterCommits || e.target.tagName !== "TEXTAREA" || e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        finish(true);
+      }
+    });
+    return box;
+  }
+
+  const hintKeys = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
+
+  // --- Header fields --------------------------------------------------------
+
+  function titleField() {
+    return editable(
+      "h1",
+      "project-title",
+      () => p.title,
+      (close) => {
+        const ta = autosize(h("textarea", { rows: 1, class: "title-input", "aria-label": "Title" }));
+        ta.value = p.title;
+        return editorBox([ta], {
+          enterCommits: true,
+          commit: () => {
+            const v = ta.value.replace(/\s+/g, " ").trim();
+            if (!v) {
+              toast("The title must not be empty", "error");
+              return false;
+            }
+            if (v !== p.title) {
+              p.title = v;
+              save();
+            }
+            close();
+          },
+          cancel: close,
+        });
+      },
+    );
+  }
+
+  function groupField() {
+    return editable(
+      "span",
+      "group-field",
+      () => (p.group ? p.group.split("/").join(" › ") : h("span", { class: "placeholder" }, readOnly ? "No group" : "Add to a group")),
+      (close) => {
+        const list = h("datalist", { id: "project-groups" });
+        loadScan()
+          .then((scan) => list.replaceChildren(...groupNames(scan).map((g) => h("option", { value: g }))))
+          .catch(() => {});
+        const inp = h("input", { type: "text", value: p.group, list: "project-groups", placeholder: "No group (e.g. Platform/Identity)", "aria-label": "Group" });
+        return editorBox([inp, list], {
+          commit: () => {
+            const v = inp.value.trim().replace(/^\/+|\/+$/g, "");
+            if (v !== p.group) {
+              p.group = v;
+              save();
+            }
+            close();
+          },
+          cancel: close,
+          hint: "Changing the group moves the project folder.",
+        });
+      },
+    );
+  }
+
+  function statusField() {
+    if (readOnly) return statusBadge(p.status);
+    const sel = h(
+      "select",
+      {
+        class: `status-select status-${p.status}`,
+        title: "Status",
+        "aria-label": "Status",
+        onchange: () => {
+          p.status = sel.value;
+          sel.className = `status-select status-${p.status}`;
+          save();
+        },
+      },
+      st.statuses.map((s) => h("option", { value: s, selected: s === p.status }, statusLabel(s))),
+    );
+    return sel;
+  }
+
+  function tagsField() {
+    const chips = h("span", { class: "chips" });
+    const renderChips = () =>
+      chips.replaceChildren(
+        ...p.tags.map((t) =>
+          h(
+            "span",
+            { class: "tag" },
+            `#${t}`,
+            readOnly
+              ? null
+              : h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "tag-remove",
+                    title: `Remove #${t}`,
+                    onclick: () => {
+                      p.tags = p.tags.filter((x) => x !== t);
+                      save();
+                      renderChips();
+                    },
+                  },
+                  "×",
+                ),
+          ),
+        ),
+      );
+    renderChips();
+    const box = h("div", { class: "tag-editor" }, chips);
+    if (readOnly) return box;
+
+    const addButton = h("button", { type: "button", class: "tag add", onclick: () => startAdding() }, "+ tag");
+    box.append(addButton);
+
+    function startAdding() {
+      openEditors++;
+      let done = false;
+      const inp = h("input", { type: "text", class: "tag-input", placeholder: "new tag", "aria-label": "New tag" });
+      const take = () => {
+        const added = inp.value
+          .split(/[,\s]+/)
+          .map((s) => s.replace(/^#+/, "").trim())
+          .filter((t) => t && !p.tags.includes(t));
+        inp.value = "";
+        if (!added.length) return false;
+        p.tags = [...p.tags, ...new Set(added)];
+        save();
+        renderChips();
+        return true;
+      };
+      const finish = (keep) => {
+        if (done) return;
+        done = true;
+        stopOutside();
+        if (keep) take();
+        inp.replaceWith(addButton);
+        openEditors--;
+        settle();
+      };
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === ",") {
+          e.preventDefault();
+          if (!take() && e.key === "Enter") finish(false);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          finish(false);
+        }
+      });
+      inp.addEventListener("blur", () => finish(true));
+      const stopOutside = onPointerOutside(inp, () => finish(true));
+      addButton.replaceWith(inp);
+      inp.focus();
+    }
+    return box;
+  }
+
+  function descriptionField() {
+    return editable(
+      "div",
+      "description",
+      () => (p.description ? renderMarkdown(p.description) : h("p", { class: "placeholder" }, readOnly ? "No description." : "Add a description…")),
+      (close) => {
+        const ta = autosize(h("textarea", { class: "description-input", placeholder: "Markdown is supported.", "aria-label": "Description" }));
+        ta.value = p.description;
+        return editorBox([ta], {
+          hint: `Markdown · ${hintKeys}+Enter or click outside to save · Esc to cancel`,
+          commit: () => {
+            const v = ta.value.trim();
+            if (v !== p.description) {
+              p.description = v;
+              save();
+            }
+            close();
+          },
+          cancel: close,
+        });
+      },
+    );
+  }
+
+  /**
+   * A list of items where each row is edited in place.
+   * opts: key (field of p), cls, empty, add, blank(), view(item),
+   *       editor(draft) -> { fields, read() }, isEmpty(value), validate(value) -> error | null
+   */
+  function editableList(opts) {
+    const ul = h("ul", { class: `item-list ${opts.cls}` });
+    const emptyRow = h("li", { class: "empty-row" }, opts.empty);
+    const refreshEmpty = () => {
+      if (p[opts.key].length || ul.querySelector(".editing")) emptyRow.remove();
+      else if (!emptyRow.isConnected) ul.append(emptyRow);
+    };
+
+    function row(item) {
+      let current = item;
+      const li = editable(
+        "li",
+        "item",
+        () =>
+          current
+            ? [
+                opts.view(current),
+                readOnly
+                  ? null
+                  : h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "icon-button remove",
+                        title: "Remove",
+                        "aria-label": "Remove",
+                        onmousedown: (e) => e.preventDefault(),
+                        onclick: () => {
+                          p[opts.key] = p[opts.key].filter((x) => x !== current);
+                          li.remove();
+                          save();
+                          refreshEmpty();
+                        },
+                      },
+                      "✕",
+                    ),
+              ]
+            : [],
+        (close) => {
+          const draft = current ? { ...current } : opts.blank();
+          const { fields, read } = opts.editor(draft);
+          const drop = () => {
+            li.remove();
+            close();
+            refreshEmpty();
+          };
+          return editorBox(fields, {
+            commit: () => {
+              const value = read();
+              if (opts.isEmpty(value)) {
+                if (current) close();
+                else drop();
+                return;
+              }
+              const error = opts.validate(value);
+              if (error) {
+                toast(error, "error");
+                return false;
+              }
+              const changed = !current || Object.keys(value).some((k) => value[k] !== current[k]);
+              if (changed) {
+                p[opts.key] = current ? p[opts.key].map((x) => (x === current ? value : x)) : [...p[opts.key], value];
+                current = value;
+                save();
+              }
+              close();
+            },
+            cancel: () => (current ? close() : drop()),
+          });
+        },
+      );
+      return li;
+    }
+
+    for (const item of p[opts.key]) ul.append(row(item));
+    refreshEmpty();
+    const addButton = readOnly
+      ? null
+      : h(
+          "button",
+          {
+            type: "button",
+            class: "link-button add-item",
+            onclick: () => {
+              const li = row(null);
+              ul.append(li);
+              li.open();
+              refreshEmpty();
+            },
+          },
+          opts.add,
+        );
+    return [ul, addButton];
+  }
+
+  const field = (label, el) => h("label", { class: "field" }, h("span", {}, label), el);
+
+  function linksField() {
+    return editableList({
+      key: "links",
+      cls: "links",
+      empty: "No links yet.",
+      add: "+ Add link",
+      blank: () => ({ title: "", url: "", kind: "" }),
+      view: (l) => [
+        h("span", { class: "item-icon", title: l.kind || "link" }, KIND_ICONS[l.kind] || "🔗"),
+        h("span", { class: "item-main" }, externalLink(l.url, l.title || hostOf(l.url), "item-title"), h("span", { class: "item-sub" }, hostOf(l.url))),
+      ],
+      editor: (d) => {
+        const url = h("input", { type: "url", value: d.url, placeholder: "https://…" });
+        const title = h("input", { type: "text", value: d.title, placeholder: "Optional" });
+        const kind = h(
+          "select",
+          {},
+          h("option", { value: "" }, "auto-detect"),
+          LINK_KINDS.map((k) => h("option", { value: k, selected: d.kind === k }, `${KIND_ICONS[k]} ${k}`)),
+        );
+        return {
+          fields: [field("URL", url), h("div", { class: "field-row" }, field("Title", title), field("Kind", kind))],
+          read: () => ({ url: url.value.trim(), title: title.value.trim(), kind: kind.value }),
+        };
+      },
+      isEmpty: (v) => !v.url && !v.title,
+      validate: (v) => (!v.url ? "A link needs a URL" : isSafeUrl(v.url) ? null : "Links must start with http(s):// or obsidian://"),
+    });
+  }
+
+  function peopleField() {
+    return editableList({
+      key: "people",
+      cls: "people",
+      empty: "No people yet.",
+      add: "+ Add person",
+      blank: () => ({ name: "", email: "", role: "" }),
+      view: (x) => [
+        h("span", { class: "avatar", "aria-hidden": "true" }, initials(x.name || x.email)),
+        h(
+          "span",
+          { class: "item-main" },
+          h("span", { class: "item-title" }, x.name || x.email),
+          x.email ? h("a", { class: "item-sub", href: `mailto:${x.email}` }, x.email) : null,
+        ),
+        x.role ? h("span", { class: "badge role" }, x.role) : null,
+      ],
+      editor: (d) => {
+        const name = h("input", { type: "text", value: d.name, placeholder: "Name" });
+        const email = h("input", { type: "email", value: d.email, placeholder: "name@example.com" });
+        const roleOptions = [...new Set([...st.roles, ...(d.role ? [d.role] : [])])];
+        const role = h(
+          "select",
+          {},
+          h("option", { value: "" }, "—"),
+          roleOptions.map((r) => h("option", { value: r, selected: d.role === r }, r)),
+        );
+        return {
+          fields: [field("Name", name), h("div", { class: "field-row" }, field("Email", email), field("Role", role))],
+          read: () => ({ name: name.value.trim(), email: email.value.trim(), role: role.value }),
+        };
+      },
+      isEmpty: (v) => !v.name && !v.email,
+      validate: () => null,
+    });
+  }
+
+  function datesField() {
+    return editableList({
+      key: "dates",
+      cls: "dates",
+      empty: "No dates yet.",
+      add: "+ Add date",
+      blank: () => ({ label: "", date: "" }),
+      view: (d) => [
+        h("span", { class: `date-dot ${dateTone(d.date)}`, "aria-hidden": "true" }),
+        h("span", { class: "item-main" }, h("span", { class: "item-title" }, d.label), h("span", { class: "item-sub" }, relativeDate(d.date))),
+        h("span", { class: `date-value ${dateTone(d.date)}` }, formatDate(d.date)),
+      ],
+      editor: (d) => {
+        const label = h("input", { type: "text", value: d.label, list: "date-labels", placeholder: "e.g. production" });
+        const date = h("input", { type: "date", value: d.date });
+        return {
+          fields: [
+            h("div", { class: "field-row" }, field("What", label), field("Date", date)),
+            h("datalist", { id: "date-labels" }, (st.date_labels || []).map((l) => h("option", { value: l }))),
+          ],
+          read: () => ({ label: label.value.trim(), date: date.value }),
+        };
+      },
+      isEmpty: (v) => !v.label && !v.date,
+      validate: (v) => (!v.label ? "A date needs a label, e.g. production" : !v.date ? `Pick a date for ${v.label}` : null),
+    });
+  }
+
+  // --- Layout ---------------------------------------------------------------
+
+  function archiveButton() {
+    return h(
+      "button",
+      {
+        type: "button",
+        class: "button",
+        onclick: async () => {
+          const action = p.archived ? "unarchive" : "archive";
+          if (!p.archived && !confirm(`Archive "${p.title}"? It will be moved to the archive folder.`)) return;
+          try {
+            await chain;
+            const moved = await api("POST", `/api/project/${action}?id=${enc(currentId)}`, {});
+            toast(p.archived ? "Project restored" : "Project archived");
+            location.hash = projectHref(moved.id);
+          } catch (e) {
+            toast(e.message, "error");
+          }
+        },
+      },
+      p.archived ? "Unarchive" : "Archive",
+    );
+  }
+
+  const panel = (title, ...body) => h("section", { class: "panel" }, h("h2", { class: "panel-title" }, title), ...body);
+
+  function render() {
+    const root = st.root;
+    const obsidianUrl = `obsidian://open?path=${enc(`${root}/${p.id}/project.md`)}`;
+    setView(
+      p.archived ? "archive" : "projects",
+      h(
+        "div",
+        { class: "project-page" },
+        h(
+          "header",
+          { class: "panel project-header" },
+          h(
+            "div",
+            { class: "breadcrumb" },
+            h("a", { href: p.archived ? "#/archive" : "#/" }, p.archived ? "Archive" : "Projects"),
+            h("span", { class: "sep" }, "/"),
+            groupField(),
+          ),
+          titleField(),
+          h(
+            "div",
+            { class: "header-row" },
+            statusField(),
+            p.archived ? h("span", { class: "badge archived" }, "archived") : null,
+            tagsField(),
+          ),
+          h(
+            "div",
+            { class: "header-actions" },
+            saveState,
+            h("a", { class: "button", href: obsidianUrl }, "Open in Obsidian"),
+            archiveButton(),
+          ),
+          readOnly ? h("p", { class: "notice small" }, "Archived projects are read-only. Unarchive to make changes.") : null,
+        ),
+        h(
+          "div",
+          { class: "project-grid" },
+          h("div", { class: "column" }, panel("Description", descriptionField()), panel("Links", ...linksField())),
+          h("div", { class: "column" }, panel("Dates", ...datesField()), panel("People", ...peopleField())),
+        ),
+        h("p", { class: "muted path" }, `${root}/${p.id}/project.md`),
+      ),
+    );
+  }
+
+  render();
 }
 
 // ---------------------------------------------------------------------------
@@ -668,11 +1223,13 @@ async function viewSettings() {
   const st = state.status;
 
   const root = h("input", { type: "text", value: config.storage.root, placeholder: "~/Obsidian/Work/Projects", required: true });
-  const ignore = h("textarea", { rows: 4 });
+  const ignore = autosize(h("textarea", { rows: 3 }));
   ignore.value = config.storage.ignore.join("\n");
   const archive = h("input", { type: "text", value: config.storage.archive_folder });
-  const roles = h("textarea", { rows: 4 });
+  const roles = autosize(h("textarea", { rows: 3 }));
   roles.value = config.roles.available.join("\n");
+  const dateLabels = autosize(h("textarea", { rows: 3 }));
+  dateLabels.value = (config.dates?.labels || []).join("\n");
   const port = h("input", { type: "number", min: 1024, max: 65535, value: config.port });
   const autostart = h("input", { type: "checkbox", checked: config.autostart, disabled: !st.autostart_supported });
 
@@ -681,7 +1238,7 @@ async function viewSettings() {
   const form = h(
     "form",
     {
-      class: "edit-form",
+      class: "form",
       onsubmit: async (e) => {
         e.preventDefault();
         const next = structuredClone(config);
@@ -689,6 +1246,7 @@ async function viewSettings() {
         next.storage.ignore = lines(ignore);
         next.storage.archive_folder = archive.value;
         next.roles.available = lines(roles);
+        next.dates = { ...(next.dates || {}), labels: lines(dateLabels) };
         next.port = Number(port.value);
         next.autostart = autostart.checked;
         try {
@@ -706,20 +1264,32 @@ async function viewSettings() {
         }
       },
     },
-    h("h2", {}, "Storage"),
-    h("label", {}, "Root folder", root, h("small", {}, "All projects live below this folder, e.g. your Obsidian vault or a subfolder of it.")),
-    h("label", {}, "Ignored folders", ignore, h("small", {}, "One per line. Folder names or relative paths; * matches anything. Hidden folders are always skipped.")),
-    h("label", {}, "Archive folder", archive, h("small", {}, "Archived projects are moved here (below the root folder).")),
-    h("h2", {}, "Roles"),
-    h("label", {}, "Available roles", roles, h("small", {}, "One per line.")),
-    h("h2", {}, "Server"),
-    h("label", {}, "Port", port),
     h(
-      "label",
-      { class: "checkbox" },
-      autostart,
-      " Launch Medusa automatically on login",
-      st.autostart_supported ? null : h("small", {}, "Not supported on this system."),
+      "section",
+      { class: "panel" },
+      h("h2", { class: "panel-title" }, "Storage"),
+      h("label", {}, "Root folder", root, h("small", {}, "All projects live below this folder, e.g. your Obsidian vault or a subfolder of it.")),
+      h("label", {}, "Ignored folders", ignore, h("small", {}, "One per line. Folder names or relative paths; * matches anything. Hidden folders are always skipped.")),
+      h("label", {}, "Archive folder", archive, h("small", {}, "Archived projects are moved here (below the root folder).")),
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", { class: "panel-title" }, "Projects"),
+      h("label", {}, "Roles", roles, h("small", {}, "One per line. Offered when adding people to a project.")),
+      h("label", {}, "Date labels", dateLabels, h("small", {}, "One per line, e.g. testing, stage, production. Suggested when adding dates; any other label works too.")),
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", { class: "panel-title" }, "Server"),
+      h("label", {}, "Port", port),
+      h(
+        "label",
+        { class: "checkbox" },
+        autostart,
+        h("span", {}, " Launch Medusa automatically on login", st.autostart_supported ? null : h("small", {}, "Not supported on this system.")),
+      ),
     ),
     h("div", { class: "actions" }, h("button", { type: "submit", class: "button primary" }, "Save settings")),
   );
@@ -728,13 +1298,13 @@ async function viewSettings() {
     "settings",
     h(
       "section",
-      { class: "content narrow" },
-      h("h1", {}, st.configured ? "Settings" : "Welcome to Medusa"),
+      { class: "content page" },
+      h("h1", { class: "page-title" }, st.configured ? "Settings" : "Welcome to Medusa"),
       st.configured
         ? null
-        : h("div", { class: "notice" }, "Choose the folder where Medusa should keep your projects. It is created as plain Markdown, so pointing it into your Obsidian vault works great."),
+        : h("div", { class: "notice" }, "Choose the folder where Medusa should keep your projects. They are stored as plain Markdown, so pointing it into your Obsidian vault works great."),
       form,
-      h("p", { class: "muted" }, `Medusa ${st.version}`),
+      h("p", { class: "muted small" }, `Medusa ${st.version}`),
     ),
   );
 }

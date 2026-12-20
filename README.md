@@ -10,7 +10,7 @@ with any editor.
 
 > **Status:** Early development. This README describes the intended design.
 > Implemented so far (roadmap step 1): projects stored as Markdown, groups,
-> tags, links, people with roles, archiving, the web UI, settings, and
+> tags, links, people with roles, project dates, archiving, the web UI, settings, and
 > install / start / stop / uninstall with auto-launch. Everything else is
 > planned; see the [Roadmap](#roadmap).
 
@@ -138,6 +138,8 @@ A project is a **directory** containing a `project.md` file. Each project has:
   other URL
 - **People with roles** — e.g. architect, product manager, program manager
   (the set of roles is configurable)
+- **Dates** — milestones such as testing, stage, or production (labels are
+  free text; suggested labels are configurable)
 - **Meetings** — one-off or recurring, created in Medusa or organized by others
 - **Todos** — manual or derived from Slack and meetings
 - **Check-in history** — periodic status updates
@@ -241,6 +243,11 @@ links:
     url: https://example.slack.com/archives/C0123/p1700000000000000
     kind: slack
     monitor: true
+dates:
+  - label: testing
+    date: 2027-01-15
+  - label: production
+    date: 2027-03-01
 checkin:
   interval: weekly
 ---
@@ -485,13 +492,15 @@ Main views:
 - **Projects** — tree view by folder, filter by tag and status, full-text
   search.
 - **Project detail** — description, people, links with live JIRA/Slack info,
-  meetings, todos, check-in history.
+  dates, meetings, todos, check-in history. Every field is edited in place:
+  click it, change it, and it is saved when you press Enter or click
+  elsewhere (Esc cancels). Archived projects are read-only.
 - **Todos** — all todos across projects.
 - **Meetings** — upcoming occurrences across projects and the "Unassigned
   meetings" inbox.
 - **Archive** — archived projects.
 - **Settings** — root folder, ignore patterns, port, auto-launch, integrations,
-  AI backend, polling intervals, roles, update.
+  AI backend, polling intervals, roles, date labels, update.
 
 Planned later: urgent projects, overdue projects, and other attention views
 (to be specified).
@@ -514,6 +523,9 @@ archive_folder = "_Archive"
 
 [roles]
 available = ["architect", "product-manager", "program-manager"]
+
+[dates]
+labels = ["testing", "stage", "production"]   # suggestions for project dates
 
 [jira]
 base_url = "https://example.atlassian.net"

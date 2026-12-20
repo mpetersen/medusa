@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::paths::write_atomic;
 use crate::project::{
-    FrontMatter, Link, PROJECT_FILE, Person, ProjectDoc, STATUSES, detect_link_kind,
-    normalize_tags,
+    FrontMatter, Link, PROJECT_FILE, Person, ProjectDate, ProjectDoc, STATUSES, detect_link_kind,
+    is_valid_date, normalize_tags,
 };
 
 const MAX_DEPTH: usize = 32;
@@ -53,7 +53,17 @@ pub struct Project {
     pub tags: Vec<String>,
     pub people: Vec<PersonDto>,
     pub links: Vec<LinkDto>,
+    pub dates: Vec<DateDto>,
     pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DateDto {
+    #[serde(default)]
+    pub label: String,
+    /// `YYYY-MM-DD`.
+    #[serde(default)]
+    pub date: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +98,8 @@ pub struct ProjectInput {
     pub people: Vec<PersonDto>,
     #[serde(default)]
     pub links: Vec<LinkDto>,
+    #[serde(default)]
+    pub dates: Vec<DateDto>,
     #[serde(default)]
     pub description: String,
 }
@@ -271,6 +283,14 @@ impl Store {
                     url: l.url,
                 })
                 .collect(),
+            dates: front
+                .dates
+                .into_iter()
+                .map(|d| DateDto {
+                    label: d.label,
+                    date: d.date,
+                })
+                .collect(),
             description: doc.description,
         }
     }
@@ -423,6 +443,19 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
             k => k.into(),
         };
     }
+    input.dates.retain(|d| !d.label.trim().is_empty() || !d.date.trim().is_empty());
+    for date in &mut input.dates {
+        date.label = date.label.trim().into();
+        date.date = date.date.trim().into();
+        if date.label.is_empty() {
+            return Err(invalid(format!("date {} needs a label", date.date)));
+        }
+        if !is_valid_date(&date.date) {
+            return Err(invalid(format!("{:?} needs a valid date (YYYY-MM-DD)", date.label)));
+        }
+    }
+    // Chronological, so the file reads like a timeline (stable for equal dates).
+    input.dates.sort_by(|a, b| a.date.cmp(&b.date));
     input.description = input.description.trim().replace("\r\n", "\n");
     Ok(input)
 }
@@ -465,6 +498,20 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
                 .links
                 .iter()
                 .find(|o| o.url == l.url)
+                .map(|o| o.extra.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    doc.front.dates = input
+        .dates
+        .iter()
+        .map(|d| ProjectDate {
+            label: d.label.clone(),
+            date: d.date.clone(),
+            extra: old
+                .dates
+                .iter()
+                .find(|o| o.label == d.label)
                 .map(|o| o.extra.clone())
                 .unwrap_or_default(),
         })
@@ -691,6 +738,36 @@ mod tests {
             kind: String::new(),
         }];
         assert!(s.create(bad).is_err());
+        for (label, date) in [("", "2027-01-01"), ("prod", ""), ("prod", "2027-02-30")] {
+            let mut bad = input("X", "");
+            bad.dates = vec![DateDto { label: label.into(), date: date.into() }];
+            assert!(s.create(bad).is_err(), "{label} {date}");
+        }
+    }
+
+    #[test]
+    fn dates_are_sorted_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let mut new = input("X", "");
+        new.dates = vec![
+            DateDto { label: "production".into(), date: "2027-03-01".into() },
+            DateDto { label: " ".into(), date: "".into() },
+            DateDto { label: "testing".into(), date: "2027-01-15".into() },
+        ];
+        let p = s.create(new).unwrap();
+        let labels: Vec<_> = p.dates.iter().map(|d| d.label.as_str()).collect();
+        assert_eq!(labels, vec!["testing", "production"]);
+        assert_eq!(p.dates[0].date, "2027-01-15");
+        let text = std::fs::read_to_string(dir.path().join("X/project.md")).unwrap();
+        assert!(text.contains("label: testing"), "{text}");
+        // Unquoted YAML dates (as typed in Obsidian) load as well.
+        std::fs::write(
+            dir.path().join("X/project.md"),
+            "---\ntitle: X\ndates:\n  - label: go-live\n    date: 2027-04-01\n---\n",
+        )
+        .unwrap();
+        assert_eq!(s.load("X").unwrap().dates[0].date, "2027-04-01");
     }
 
     #[test]

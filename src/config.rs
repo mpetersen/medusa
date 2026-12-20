@@ -16,6 +16,7 @@ pub struct Config {
     pub autostart: bool,
     pub storage: StorageConfig,
     pub roles: RolesConfig,
+    pub dates: DatesConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +36,21 @@ pub struct RolesConfig {
     pub available: Vec<String>,
 }
 
+/// Suggested labels for project dates (any other label can be typed as well).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatesConfig {
+    pub labels: Vec<String>,
+}
+
+impl Default for DatesConfig {
+    fn default() -> Self {
+        Self {
+            labels: vec!["testing".into(), "stage".into(), "production".into()],
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -42,6 +58,7 @@ impl Default for Config {
             autostart: true,
             storage: StorageConfig::default(),
             roles: RolesConfig::default(),
+            dates: DatesConfig::default(),
         }
     }
 }
