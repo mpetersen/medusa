@@ -28,6 +28,7 @@ with any editor.
   - [Secrets](#secrets)
   - [Links](#links)
   - [JIRA](#jira)
+  - [Wiki (Confluence)](#wiki-confluence)
   - [People Autocomplete](#people-autocomplete)
   - [Slack](#slack)
   - [Calendar (Outlook)](#calendar-outlook)
@@ -257,13 +258,15 @@ Move all internal services from the legacy auth server to Okta.
 
 - [Architecture](https://wiki.example.com/display/ARCH/Auth+Migration)
   - kind: wiki
+  - authors: Jane Doe, John Smith
   - description:
     Target architecture, still a draft.
   - todos:
     - [ ] Review section 3 (created: 2026-12-15, due: 2026-12-22)
     - [x] Read the intro (created: 2026-12-15, done: 2026-12-16)
-- [Epic](https://example.atlassian.net/browse/AUTH-123)
+- [Migrate internal services to Okta](https://example.atlassian.net/browse/AUTH-123)
   - kind: jira
+  - authors: John Smith
 - [Kickoff thread](https://example.slack.com/archives/C0123/p1700000000000000)
   - kind: slack
   - monitor: true
@@ -351,16 +354,22 @@ later.
 
 Every link is clickable and opens in the default browser. Links are typed
 (`wiki`, `jira`, `slack`, `other`), detected automatically from the URL where
-possible. JIRA and Slack links are "intelligent" — see below.
+possible (including the configured JIRA and wiki servers). JIRA, wiki and
+Slack links are "intelligent" — see below.
 
-Besides title, type and URL, every link (of any type) has an optional
-**description** (Markdown, may span several lines) and a list of **todos**.
+Besides title, type and URL, every link (of any type) has optional
+**authors**, an optional **description** (Markdown, may span several lines)
+and a list of **todos**. All of it is stored in Markdown.
 Links are stored in the `## Links` section of `project.md` (see the example
 above):
 
 - One list item per link: `[Title](url)`, or `<url>` without a title.
-- Sub-items `kind:`, `description:` (text indented below it) and `todos:`
-  (tasks indented below it). Other sub-items, e.g. `monitor: true`, are kept.
+- Sub-items `kind:`, `authors:` (comma-separated names), `description:` (text
+  indented below it) and `todos:` (tasks indented below it). Other sub-items,
+  e.g. `monitor: true`, are kept.
+- For JIRA and wiki links, an empty title and empty authors are filled in from
+  JIRA / the wiki and saved. Values you entered are never overwritten; clear a
+  field to have it fetched again.
 - Each todo is a task with its dates in parentheses:
   `- [ ] text (created: 2026-12-15, due: 2026-12-22)`. `created` is set when
   the todo is added, `done:` when it is checked off. `due` is optional.
@@ -401,24 +410,44 @@ For each JIRA link (`…/browse/KEY-123`, `…?selectedIssue=KEY-123`, …), Med
 fetches the issue's **summary, status, assignee, reporter, type, priority, due
 date, and the configured people fields**:
 
-- Shown with the link: the issue key, the summary (used as the title if the
-  link has none), a status pill, the assignee, type, priority, due date, and
-  when it was last updated. Errors (e.g. no access) are shown at the link; the
-  last good data is kept.
+- The **summary becomes the link title** and the **reporter its author** if
+  the link has none (saved in `project.md`, see [Links](#links)).
+- Shown with the link: the issue key, a status pill, the assignee, type,
+  priority, due date, and when it was last updated. Errors (e.g. no access)
+  are shown at the link; the last good data is kept.
 - Refreshed in the background (interval configurable, default 60 minutes),
   right away for new links, and on demand with the link's **↻** button.
-- Cached in `~/.medusa/index/jira.json` (derived data); nothing is written to
-  `project.md`.
+- Status, assignee etc. are cached in `~/.medusa/index/jira.json` (derived
+  data) and not written to `project.md`.
 - Uses the system's certificate store, so company CAs work.
 
 Everyone found (assignee, reporter, people fields) is added to the **people
 directory**, see
 [People Autocomplete](#people-autocomplete).
 
+### Wiki (Confluence)
+
+Set up in **Settings → Wiki**: the wiki URL (Confluence Cloud:
+`https://acme.atlassian.net/wiki`), and email + API token (Cloud) or a personal
+access token (Server/Data Center), stored in `~/.medusa/secrets/wiki_token` or
+read from an environment variable. If the wiki is on the same site as JIRA
+and has no token of its own, the **JIRA credentials are used**. The token is
+only sent to the wiki's host. **Test connection** checks the form's values.
+
+For wiki links (`…/pages/123456/…`, `…viewpage.action?pageId=…`,
+`…/display/SPACE/Page+Title`), Medusa fetches the **page title** and the
+**authors** (creator and everyone who published changes) and fills them into
+the link's empty title and authors (saved in `project.md`). This happens
+right away for new links, in the background for links still missing them,
+and on demand with the link's **↻** button. Authors are shown at the link and
+added to the people directory. Fetched data is cached in
+`~/.medusa/index/wiki.json`.
+
 ### People Autocomplete
 
-`~/.medusa/people.json` collects people (name, email, JIRA id, where they
-were seen) from JIRA issues and from the people added to projects. When adding
+`~/.medusa/people.json` collects people (name, email, JIRA/wiki id, where
+they were seen) from JIRA issues, wiki page authors, and the people added to
+projects. When adding
 a person to a project, typing a name or email suggests matching people;
 picking one fills in name and email. The directory lives in the Medusa home,
 not in the projects folder. Slack users will be added later.

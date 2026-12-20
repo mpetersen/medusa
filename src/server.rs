@@ -17,13 +17,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, Notify, RwLock};
 
+use crate::atlassian;
 use crate::config::Config;
 use crate::jira;
 use crate::paths::{MedusaHome, write_secret};
 use crate::people;
 use crate::project::STATUSES;
 use crate::service;
-use crate::store::{Project, ProjectInput, Store, StoreError, today};
+use crate::store::{LinkMeta, Project, ProjectInput, Store, StoreError, today};
+use crate::wiki;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -42,6 +44,8 @@ pub struct AppState {
     quit: AtomicBool,
     /// Cached JIRA issue data (persisted to `~/.medusa/index/jira.json`).
     jira_cache: RwLock<jira::Cache>,
+    /// Cached wiki page data (persisted to `~/.medusa/index/wiki.json`).
+    wiki_cache: RwLock<wiki::Cache>,
 }
 
 type Shared = Arc<AppState>;
@@ -50,8 +54,10 @@ type Shared = Arc<AppState>;
 pub async fn run(home: MedusaHome) -> Result<()> {
     let config = Config::load(&home)?;
     let jira_cache = jira::Cache::load(&home.jira_cache_file());
+    let wiki_cache = wiki::Cache::load(&home.wiki_cache_file());
     let state = Arc::new(AppState {
         jira_cache: RwLock::new(jira_cache),
+        wiki_cache: RwLock::new(wiki_cache),
         home,
         port: AtomicU16::new(config.port),
         config: RwLock::new(config),
@@ -60,7 +66,7 @@ pub async fn run(home: MedusaHome) -> Result<()> {
         quit: AtomicBool::new(false),
     });
 
-    tokio::spawn(jira_refresh_loop(state.clone()));
+    tokio::spawn(link_refresh_loop(state.clone()));
 
     let signals = state.clone();
     tokio::spawn(async move {
@@ -123,12 +129,17 @@ pub fn router(state: Shared) -> Router {
         .route("/api/groups/rename", post(rename_group))
         .route("/api/groups/delete", post(delete_group))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/wiki/test", post(test_wiki))
+        .route("/api/links/refresh", post(refresh_link))
+        .route(
+            "/api/secrets/wiki_token",
+            axum::routing::put(put_wiki_token),
+        )
         .route(
             "/api/secrets/jira_token",
             axum::routing::put(put_jira_token),
         )
         .route("/api/jira/test", post(test_jira))
-        .route("/api/jira/refresh", post(refresh_jira))
         .route("/api/people", get(list_people))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -248,6 +259,18 @@ struct Status {
     date_labels: Vec<String>,
     statuses: &'static [&'static str],
     jira: JiraStatus,
+    wiki: WikiStatus,
+}
+
+#[derive(Serialize)]
+struct WikiStatus {
+    base_url: String,
+    /// A token is stored in `~/.medusa/secrets/wiki_token`.
+    token_stored: bool,
+    /// `own`, `jira` (same host as JIRA, no own token) or empty.
+    credentials: &'static str,
+    ready: bool,
+    problem: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -289,6 +312,18 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
                 problem: problem.filter(|_| !untouched),
             }
         },
+        wiki: {
+            let problem = wiki::setup_problem(&state.home, &config.wiki, &config.jira);
+            let untouched =
+                config.wiki.base_url.trim().is_empty() && config.wiki.token_env.trim().is_empty();
+            WikiStatus {
+                base_url: config.wiki.base_url.trim().to_string(),
+                token_stored: state.home.secret_file("wiki_token").is_file(),
+                credentials: wiki::credential_source(&state.home, &config.wiki, &config.jira),
+                ready: problem.is_none(),
+                problem: problem.filter(|_| !untouched),
+            }
+        },
     })
 }
 
@@ -304,17 +339,106 @@ struct IdQuery {
     id: String,
 }
 
-/// Adds cached JIRA data to the project's JIRA links.
+/// Adds cached JIRA and wiki data to the project's links.
 async fn annotate(state: &AppState, mut project: Project) -> Json<Project> {
-    let config = state.config.read().await.jira.clone();
-    let cache = state.jira_cache.read().await;
+    let config = state.config.read().await.clone();
+    let jira_cache = state.jira_cache.read().await;
+    let wiki_cache = state.wiki_cache.read().await;
     for link in &mut project.links {
-        // Only links on the configured JIRA: the cache is keyed by issue key.
-        if link.kind == "jira" && jira::is_configured_host(&config, &link.url) {
-            link.jira = jira::issue_key(&link.url).and_then(|key| cache.issues.get(&key).cloned());
+        // Only links on the configured servers: the JIRA cache is keyed by issue key.
+        if link.kind == "jira" && jira::is_configured_host(&config.jira, &link.url) {
+            link.jira =
+                jira::issue_key(&link.url).and_then(|key| jira_cache.issues.get(&key).cloned());
+        }
+        if link.kind == "wiki" && wiki::is_configured_host(&config.wiki, &link.url) {
+            link.wiki = wiki_cache.pages.get(&link.url).cloned();
         }
     }
     Json(project)
+}
+
+/// Fetched title and authors for a link, from the caches: the JIRA summary
+/// and reporter, or the wiki page's title and authors.
+fn link_meta(
+    config: &Config,
+    jira_cache: &jira::Cache,
+    wiki_cache: &wiki::Cache,
+    url: &str,
+    kind: &str,
+) -> Option<LinkMeta> {
+    match kind {
+        "jira" if jira::is_configured_host(&config.jira, url) => {
+            let issue = jira_cache.issues.get(&jira::issue_key(url)?)?;
+            Some(LinkMeta {
+                title: issue.summary.clone(),
+                authors: issue
+                    .reporter
+                    .iter()
+                    .map(|r| r.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .collect(),
+            })
+        }
+        "wiki" if wiki::is_configured_host(&config.wiki, url) => {
+            let page = wiki_cache.pages.get(url)?;
+            Some(LinkMeta {
+                title: page.title.clone(),
+                authors: page
+                    .authors
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .collect(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Fills empty link titles and authors of a project from the caches (writes
+/// the file if anything changed). Callers hold the write lock.
+async fn fill_project_links(state: &AppState, store: &Store, id: &str) -> Result<bool> {
+    let config = state.config.read().await.clone();
+    let jira_cache = state.jira_cache.read().await;
+    let wiki_cache = state.wiki_cache.read().await;
+    store.fill_link_metadata(id, &|url, kind| {
+        link_meta(&config, &jira_cache, &wiki_cache, url, kind)
+    })
+}
+
+/// The kind of a link on the configured JIRA or wiki (for "auto-detect"),
+/// which may not be recognizable from the URL alone (e.g. a company JIRA at
+/// `issues.example.com`).
+fn configured_kind(config: &Config, url: &str) -> Option<&'static str> {
+    if jira::is_configured_host(&config.jira, url) && jira::issue_key(url).is_some() {
+        return Some("jira");
+    }
+    let wiki_base = config
+        .wiki
+        .base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    (!wiki_base.is_empty() && url.trim().to_ascii_lowercase().starts_with(&wiki_base))
+        .then_some("wiki")
+}
+
+/// Fills empty link titles and authors in input from the UI before it is
+/// saved, and sets the kind of auto-detected links on the configured servers.
+async fn fill_input(state: &AppState, input: &mut ProjectInput) {
+    let config = state.config.read().await.clone();
+    for link in &mut input.links {
+        if matches!(link.kind.trim(), "" | "auto")
+            && let Some(kind) = configured_kind(&config, &link.url)
+        {
+            link.kind = kind.to_string();
+        }
+    }
+    let jira_cache = state.jira_cache.read().await;
+    let wiki_cache = state.wiki_cache.read().await;
+    crate::store::fill_input_links(&mut input.links, &|url, kind| {
+        link_meta(&config, &jira_cache, &wiki_cache, url, kind)
+    });
 }
 
 /// Adds the project's people to the people directory. Best effort: the
@@ -347,8 +471,9 @@ async fn get_project(State(state): State<Shared>, Query(q): Query<IdQuery>) -> A
 
 async fn create_project(
     State(state): State<Shared>,
-    Json(input): Json<ProjectInput>,
+    Json(mut input): Json<ProjectInput>,
 ) -> ApiResult<Project> {
+    fill_input(&state, &mut input).await;
     let _guard = state.write_lock.lock().await;
     let project = store(&state).await?.create(input)?;
     remember_people(&state.home, &project);
@@ -358,8 +483,9 @@ async fn create_project(
 async fn update_project(
     State(state): State<Shared>,
     Query(q): Query<IdQuery>,
-    Json(input): Json<ProjectInput>,
+    Json(mut input): Json<ProjectInput>,
 ) -> ApiResult<Project> {
+    fill_input(&state, &mut input).await;
     let _guard = state.write_lock.lock().await;
     let project = store(&state).await?.update(&q.id, input)?;
     remember_people(&state.home, &project);
@@ -395,7 +521,7 @@ fn now_secs() -> u64 {
 
 async fn jira_client(state: &AppState) -> Result<jira::Client, ApiError> {
     let config = state.config.read().await.jira.clone();
-    jira::Client::new(&state.home, &config).ok_or_else(|| {
+    jira::client(&state.home, &config).ok_or_else(|| {
         let problem = jira::setup_problem(&state.home, &config).unwrap_or_default();
         ApiError(StoreError::Conflict(format!("JIRA is not set up: {problem}")).into())
     })
@@ -415,8 +541,7 @@ async fn refresh_issues(
     let configured = state.config.read().await.jira.people_fields.clone();
     let issues = tokio::task::spawn_blocking(move || {
         // Field names are resolved once per round (one request).
-        let fields = client
-            .people_fields(&configured)
+        let fields = jira::people_fields(&client, &configured)
             .map(|f| f.found)
             .unwrap_or_else(|e| {
                 eprintln!("warning: looking up JIRA people fields: {e:#}");
@@ -456,30 +581,139 @@ async fn refresh_issues(
 #[derive(Deserialize)]
 struct RefreshInput {
     url: String,
+    kind: String,
+    /// The project of the link: its empty title and authors are filled in.
+    #[serde(default)]
+    id: Option<String>,
 }
 
-/// Refreshes the issue of one link now (the link's refresh button).
-async fn refresh_jira(
+#[derive(Serialize)]
+struct RefreshResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jira: Option<jira::Issue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wiki: Option<wiki::Page>,
+    /// Fetched title and authors (used for empty fields only).
+    title: String,
+    authors: Vec<String>,
+}
+
+fn not_configured(what: &str, base_url: &str) -> ApiError {
+    StoreError::Invalid(format!(
+        "the link is not on the configured {what} ({})",
+        if base_url.trim().is_empty() {
+            "none set"
+        } else {
+            base_url.trim()
+        }
+    ))
+    .into()
+}
+
+/// Fetches the data of one link now (its refresh button, or a new link).
+async fn refresh_link(
     State(state): State<Shared>,
     Json(input): Json<RefreshInput>,
-) -> ApiResult<jira::Issue> {
-    let config = state.config.read().await.jira.clone();
-    let key = jira::issue_key(&input.url)
-        .ok_or_else(|| StoreError::Invalid("the link does not contain a JIRA issue key".into()))?;
-    if !jira::is_configured_host(&config, &input.url) {
-        return Err(StoreError::Invalid(format!(
-            "the link is not on the configured JIRA ({})",
-            if config.base_url.trim().is_empty() {
-                "none set"
-            } else {
-                config.base_url.trim()
+) -> ApiResult<RefreshResult> {
+    let config = state.config.read().await.clone();
+    let mut result = RefreshResult {
+        jira: None,
+        wiki: None,
+        title: String::new(),
+        authors: Vec::new(),
+    };
+    match input.kind.as_str() {
+        "jira" => {
+            let key = jira::issue_key(&input.url).ok_or_else(|| {
+                StoreError::Invalid("the link does not contain a JIRA issue key".into())
+            })?;
+            if !jira::is_configured_host(&config.jira, &input.url) {
+                return Err(not_configured("JIRA", &config.jira.base_url));
             }
-        ))
-        .into());
+            let client = jira_client(&state).await?;
+            result.jira = refresh_issues(&state, client, vec![key])
+                .await?
+                .into_iter()
+                .next();
+        }
+        "wiki" => {
+            if !wiki::is_configured_host(&config.wiki, &input.url) {
+                return Err(not_configured("wiki", &config.wiki.base_url));
+            }
+            let client =
+                wiki::client(&state.home, &config.wiki, &config.jira).ok_or_else(|| {
+                    let problem = wiki::setup_problem(&state.home, &config.wiki, &config.jira)
+                        .unwrap_or_default();
+                    ApiError(
+                        StoreError::Conflict(format!("the wiki is not set up: {problem}")).into(),
+                    )
+                })?;
+            result.wiki = refresh_pages(&state, client, vec![input.url.clone()])
+                .await?
+                .into_iter()
+                .next();
+        }
+        other => {
+            return Err(StoreError::Invalid(format!("{other} links cannot be refreshed")).into());
+        }
     }
-    let client = jira_client(&state).await?;
-    let mut issues = refresh_issues(&state, client, vec![key]).await?;
-    Ok(Json(issues.remove(0)))
+    if let Some(meta) = {
+        let jira_cache = state.jira_cache.read().await;
+        let wiki_cache = state.wiki_cache.read().await;
+        link_meta(&config, &jira_cache, &wiki_cache, &input.url, &input.kind)
+    } {
+        result.title = meta.title;
+        result.authors = meta.authors;
+    }
+    if let Some(id) = input.id.filter(|id| !id.is_empty()) {
+        let store = store(&state).await?;
+        let _guard = state.write_lock.lock().await;
+        fill_project_links(&state, &store, &id).await?;
+    }
+    Ok(Json(result))
+}
+
+/// Fetches wiki pages (blocking HTTP off the async runtime) and stores the
+/// results in the cache and the people directory.
+async fn refresh_pages(
+    state: &AppState,
+    client: wiki::Client,
+    urls: Vec<String>,
+) -> Result<Vec<wiki::Page>> {
+    let cached: Vec<Option<wiki::Page>> = {
+        let cache = state.wiki_cache.read().await;
+        urls.iter().map(|u| cache.pages.get(u).cloned()).collect()
+    };
+    let pages = tokio::task::spawn_blocking(move || {
+        let now = now_secs();
+        urls.iter()
+            .zip(&cached)
+            .map(|(url, old)| (url.clone(), wiki::refresh(&client, old.as_ref(), url, now)))
+            .collect::<Vec<_>>()
+    })
+    .await?;
+
+    let _guard = state.write_lock.lock().await;
+    {
+        let mut cache = state.wiki_cache.write().await;
+        for (url, page) in &pages {
+            cache.pages.insert(url.clone(), page.clone());
+        }
+        cache.save(&state.home.wiki_cache_file())?;
+    }
+    let path = state.home.people_file();
+    let mut dir = people::Directory::load(&path)?;
+    let today = today();
+    let mut changed = false;
+    for (_, page) in pages.iter().filter(|(_, p)| p.error.is_empty()) {
+        for person in wiki::people_of(page, &today) {
+            changed |= dir.upsert(person);
+        }
+    }
+    if changed {
+        dir.save(&path)?;
+    }
+    Ok(pages.into_iter().map(|(_, p)| p).collect())
 }
 
 /// JIRA settings as currently entered in the settings form (not saved).
@@ -514,9 +748,9 @@ async fn test_jira(
     };
     let typed = input.token.trim();
     let client = if !typed.is_empty() && config.token_env.trim().is_empty() {
-        jira::Client::with_token(&config, typed)
+        jira::client_with_token(&config, typed)
     } else {
-        jira::Client::new(&state.home, &config)
+        jira::client(&state.home, &config)
     };
     let client = match client {
         Some(client) if jira::setup_problem_url(&config).is_none() => client,
@@ -529,8 +763,8 @@ async fn test_jira(
     };
     let people_fields = input.people_fields;
     let result = tokio::task::spawn_blocking(move || {
-        let user = client.myself()?;
-        let people_fields = client.people_fields(&people_fields)?;
+        let user = jira::myself(&client)?;
+        let people_fields = jira::people_fields(&client, &people_fields)?;
         anyhow::Ok(JiraTestResult {
             user,
             people_fields,
@@ -556,34 +790,155 @@ async fn put_jira_token(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Stores (or, if empty, removes) the wiki token in `~/.medusa/secrets`.
+async fn put_wiki_token(
+    State(state): State<Shared>,
+    Json(input): Json<SecretInput>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.write_lock.lock().await;
+    write_secret(&state.home.secret_file("wiki_token"), input.value.trim())?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Wiki settings as currently entered in the settings form (not saved).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct WikiTestInput {
+    base_url: String,
+    email: String,
+    token_env: String,
+    /// A token typed into the form; empty means "the configured one".
+    token: String,
+}
+
+/// Connection test for the settings page, using the values in the form (and
+/// the saved JIRA settings for the same-host fallback).
+async fn test_wiki(
+    State(state): State<Shared>,
+    Json(input): Json<WikiTestInput>,
+) -> ApiResult<atlassian::User> {
+    let jira = state.config.read().await.jira.clone();
+    let config = crate::config::WikiConfig {
+        base_url: input.base_url,
+        email: input.email,
+        token_env: input.token_env,
+    };
+    let typed = input.token.trim();
+    let client = if !typed.is_empty() && config.token_env.trim().is_empty() {
+        wiki::client_with_token(&config, typed)
+    } else {
+        wiki::client(&state.home, &config, &jira)
+    };
+    let Some(client) = client else {
+        let problem = wiki::setup_problem(&state.home, &config, &jira).unwrap_or_default();
+        return Err(StoreError::Invalid(problem).into());
+    };
+    let user = tokio::task::spawn_blocking(move || wiki::myself(&client))
+        .await?
+        .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
+    Ok(Json(user))
+}
+
 async fn list_people(State(state): State<Shared>) -> ApiResult<Vec<people::Person>> {
     Ok(Json(
         people::Directory::load(&state.home.people_file())?.people,
     ))
 }
 
-/// Keeps the cached data of all JIRA links in active projects fresh: every
-/// minute, issues older than the configured interval (or never fetched) are
-/// refreshed.
-async fn jira_refresh_loop(state: Shared) {
+/// Every minute: refreshes JIRA issues older than the configured interval,
+/// fetches wiki pages of links that still lack a title or authors, and fills
+/// those from the fetched data into the projects.
+async fn link_refresh_loop(state: Shared) {
     tokio::time::sleep(Duration::from_secs(10)).await;
     loop {
-        if let Err(e) = refresh_stale_issues(&state).await {
-            eprintln!("warning: refreshing JIRA issues: {e:#}");
+        if let Err(e) = refresh_links(&state).await {
+            eprintln!("warning: refreshing link data: {e:#}");
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
-async fn refresh_stale_issues(state: &AppState) -> Result<()> {
+async fn refresh_links(state: &AppState) -> Result<()> {
     let config = state.config.read().await.clone();
-    let Some(client) = jira::Client::new(&state.home, &config.jira) else {
-        return Ok(());
-    };
     let Some(store) = Store::from_config(&config) else {
         return Ok(());
     };
-    let scan = tokio::task::spawn_blocking(move || store.scan()).await??;
+    let scan = {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || store.scan()).await??
+    };
+    if let Err(e) = refresh_stale_issues(state, &config, &scan).await {
+        eprintln!("warning: refreshing JIRA issues: {e:#}");
+    }
+    if let Err(e) = fetch_missing_pages(state, &config, &scan).await {
+        eprintln!("warning: fetching wiki pages: {e:#}");
+    }
+    // Fill empty titles and authors from what was fetched.
+    for project in scan.projects.iter().filter(|p| !p.archived) {
+        let needs = project.links.iter().any(|l| {
+            (l.kind == "jira" || l.kind == "wiki") && (l.title.is_empty() || l.authors.is_empty())
+        });
+        if needs {
+            let _guard = state.write_lock.lock().await;
+            if let Err(e) = fill_project_links(state, &store, &project.id).await {
+                eprintln!("warning: updating links of {}: {e:#}", project.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Wiki pages are fetched for links without a title or authors (once per
+/// refresh interval, so failing pages are not hammered).
+async fn fetch_missing_pages(
+    state: &AppState,
+    config: &Config,
+    scan: &crate::store::Scan,
+) -> Result<()> {
+    let Some(client) = wiki::client(&state.home, &config.wiki, &config.jira) else {
+        return Ok(());
+    };
+    let max_age = u64::from(config.jira.refresh_minutes) * 60;
+    let now = now_secs();
+    let mut urls: Vec<String> = Vec::new();
+    {
+        let cache = state.wiki_cache.read().await;
+        for link in scan
+            .projects
+            .iter()
+            .filter(|p| !p.archived)
+            .flat_map(|p| &p.links)
+        {
+            let incomplete = link.title.is_empty() || link.authors.is_empty();
+            if link.kind != "wiki"
+                || !incomplete
+                || !wiki::is_configured_host(&config.wiki, &link.url)
+            {
+                continue;
+            }
+            let due = cache
+                .pages
+                .get(&link.url)
+                .is_none_or(|p| now.saturating_sub(p.fetched_at) >= max_age);
+            if due && !urls.contains(&link.url) {
+                urls.push(link.url.clone());
+            }
+        }
+    }
+    if !urls.is_empty() {
+        refresh_pages(state, client, urls).await?;
+    }
+    Ok(())
+}
+
+async fn refresh_stale_issues(
+    state: &AppState,
+    config: &Config,
+    scan: &crate::store::Scan,
+) -> Result<()> {
+    let Some(client) = jira::client(&state.home, &config.jira) else {
+        return Ok(());
+    };
     let max_age = u64::from(config.jira.refresh_minutes) * 60;
     let now = now_secs();
     let mut keys: Vec<String> = Vec::new();
@@ -726,4 +1081,28 @@ pub fn ensure_port_free(port: u16) -> Result<()> {
         bail!("port {port} is already in use");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_of_configured_servers() {
+        let mut config = Config::default();
+        config.jira.base_url = "https://issues.example.com".into();
+        config.wiki.base_url = "https://acme.atlassian.net/wiki/".into();
+        let kind = |url: &str| configured_kind(&config, url);
+        assert_eq!(kind("https://issues.example.com/browse/AB-1"), Some("jira"));
+        assert_eq!(
+            kind("https://issues.example.com/secure/Dashboard.jspa"),
+            None
+        );
+        assert_eq!(
+            kind("https://acme.atlassian.net/wiki/spaces/X/pages/1/T"),
+            Some("wiki")
+        );
+        assert_eq!(kind("https://acme.atlassian.net/browse/AB-1"), None);
+        assert_eq!(kind("https://example.com"), None);
+    }
 }

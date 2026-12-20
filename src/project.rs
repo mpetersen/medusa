@@ -73,6 +73,7 @@ impl LegacyLink {
             title: self.title,
             url: self.url,
             kind: self.kind,
+            authors: Vec::new(),
             description: self.description,
             todos: self
                 .todos

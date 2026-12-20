@@ -83,6 +83,11 @@ impl MedusaHome {
         self.index_dir().join("jira.json")
     }
 
+    /// Derived cache of wiki page data (can be deleted at any time).
+    pub fn wiki_cache_file(&self) -> PathBuf {
+        self.index_dir().join("wiki.json")
+    }
+
     /// People directory used for autocomplete.
     pub fn people_file(&self) -> PathBuf {
         self.root.join("people.json")

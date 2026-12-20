@@ -6,28 +6,18 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::atlassian::{self, JIRA, text, user};
+pub use crate::atlassian::{Client, User};
 use crate::config::JiraConfig;
 use crate::paths::{MedusaHome, write_atomic};
 use crate::people;
 
 const FIELDS: &str = "summary,status,assignee,reporter,priority,issuetype,duedate,updated";
-
-/// A JIRA user as shown in the UI and fed into the people directory.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct User {
-    pub name: String,
-    pub email: String,
-    /// Account id (Cloud) or user name (Server/Data Center).
-    pub id: String,
-}
 
 /// The people in one (custom) field of an issue.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -123,52 +113,34 @@ fn leading_key(s: &str) -> Option<String> {
     valid.then(|| format!("{}-{number}", project.to_ascii_uppercase()))
 }
 
-fn host_of(url: &str) -> String {
-    url.split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
 /// Whether `url` points to the configured JIRA server.
 pub fn is_configured_host(config: &JiraConfig, url: &str) -> bool {
-    let base = host_of(config.base_url.trim());
-    !base.is_empty() && host_of(url) == base
+    atlassian::same_host(&config.base_url, url)
 }
 
-/// The token. If the config names an environment variable, the token comes
-/// only from there: `~/.medusa/medusa.env` (read now, so edits apply without a
-/// restart), else Medusa's process environment. Otherwise it comes from the
-/// secrets file `~/.medusa/secrets/jira_token`.
+/// The JIRA token (see [`atlassian::token`]).
 pub fn token(home: &MedusaHome, config: &JiraConfig) -> Option<String> {
-    let var = config.token_env.trim();
-    let token = if var.is_empty() {
-        std::fs::read_to_string(home.secret_file("jira_token")).ok()
-    } else {
-        crate::paths::read_env_file(&home.env_file())
-            .into_iter()
-            .find(|(key, _)| key == var)
-            .map(|(_, value)| value)
-            .or_else(|| std::env::var(var).ok())
-    };
-    token
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+    atlassian::token(home, &JIRA, &config.token_env)
+}
+
+/// A JIRA client; `None` if no base URL or token is configured.
+pub fn client(home: &MedusaHome, config: &JiraConfig) -> Option<Client> {
+    Client::new(
+        &JIRA,
+        &config.base_url,
+        &config.email,
+        &token(home, config)?,
+    )
+}
+
+/// A JIRA client with an explicit token (e.g. typed into the settings form).
+pub fn client_with_token(config: &JiraConfig, token: &str) -> Option<Client> {
+    Client::new(&JIRA, &config.base_url, &config.email, token)
 }
 
 /// A problem with the configured URL, as a message for the user.
 pub fn setup_problem_url(config: &JiraConfig) -> Option<String> {
-    let base = config.base_url.trim();
-    if base.is_empty() {
-        return Some("enter the JIRA URL (Settings → JIRA)".into());
-    }
-    if !(base.starts_with("https://") || base.starts_with("http://")) {
-        return Some("the JIRA URL must start with https://".into());
-    }
-    None
+    atlassian::url_problem(&JIRA, &config.base_url)
 }
 
 /// Why no client can be built, as a message for the user; `None` if ready.
@@ -179,261 +151,40 @@ pub fn setup_problem(home: &MedusaHome, config: &JiraConfig) -> Option<String> {
     if token(home, config).is_some() {
         return None;
     }
-    let var = config.token_env.trim();
-    Some(if var.is_empty() {
-        "enter a JIRA token (Settings → JIRA)".into()
-    } else {
-        format!(
-            "the environment variable {var} is not set for Medusa; add `{var}=…` to {}",
-            home.env_file().display()
-        )
-    })
+    Some(atlassian::token_problem(home, &JIRA, &config.token_env))
 }
 
-/// A configured JIRA client.
-pub struct Client {
-    agent: ureq::Agent,
-    base_url: String,
-    auth: String,
-    /// The email used for basic auth; empty for bearer auth (for messages).
-    email: String,
+/// The user the token belongs to (connection test).
+pub fn myself(client: &Client) -> Result<User> {
+    Ok(user(&client.get("/rest/api/2/myself")?).unwrap_or_default())
 }
 
-impl Client {
-    /// `None` if no base URL or token is configured (see [`setup_problem`]).
-    pub fn new(home: &MedusaHome, config: &JiraConfig) -> Option<Self> {
-        Self::with_token(config, &token(home, config)?)
-    }
-
-    /// A client with an explicit token (e.g. one typed into the settings form
-    /// and not saved yet).
-    pub fn with_token(config: &JiraConfig, token: &str) -> Option<Self> {
-        let base_url = config.base_url.trim().trim_end_matches('/').to_string();
-        let token = token.trim();
-        if base_url.is_empty() || token.is_empty() {
-            return None;
-        }
-        let email = config.email.trim();
-        let auth = if email.is_empty() {
-            format!("Bearer {token}")
-        } else {
-            format!("Basic {}", base64(format!("{email}:{token}").as_bytes()))
-        };
-        Some(Self {
-            agent: agent(),
-            base_url,
-            auth,
-            email: email.to_string(),
-        })
-    }
-
-    fn get(&self, path: &str) -> Result<Value> {
-        let url = format!("{}{path}", self.base_url);
-        let mut response = self
-            .agent
-            .get(&url)
-            .header("Authorization", &self.auth)
-            .header("Accept", "application/json")
-            .call()
-            .map_err(|e| anyhow!("cannot reach JIRA: {e}"))?;
-        let status = response.status().as_u16();
-        if (200..300).contains(&status) {
-            return response
-                .body_mut()
-                .read_json::<Value>()
-                .context("JIRA sent an unreadable answer");
-        }
-        let login_reason = response
-            .headers()
-            .get("X-Seraph-LoginReason")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(16 * 1024)
-            .read_to_string()
-            .unwrap_or_default();
-        let mut detail = jira_message(&body);
-        if !login_reason.is_empty() && !login_reason.eq_ignore_ascii_case("OK") {
-            detail.push(format!("login reason: {login_reason}"));
-        }
-        let detail = if detail.is_empty() {
-            String::new()
-        } else {
-            let parts: Vec<&str> = detail
-                .iter()
-                .map(|d| d.trim().trim_end_matches('.'))
-                .collect();
-            format!(" JIRA says: {}.", parts.join("; "))
-        };
-        Err(match status {
-            401 => anyhow!(
-                "JIRA rejected the credentials (401, {}).{detail}{}",
-                self.auth_description(),
-                self.auth_hint()
-            ),
-            403 => anyhow!("no permission in JIRA (403).{detail}"),
-            404 => anyhow!("not found in JIRA, or no access (404).{detail}"),
-            _ => anyhow!("JIRA answered with status {status}.{detail}"),
-        })
-    }
-
-    fn is_cloud(&self) -> bool {
-        host_of(&self.base_url).ends_with(".atlassian.net")
-    }
-
-    /// How the token was sent (never the token itself).
-    fn auth_description(&self) -> String {
-        if self.email.is_empty() {
-            "sent as a personal access token (Bearer), no email".into()
-        } else {
-            format!("sent as email {} + API token (Basic)", self.email)
-        }
-    }
-
-    /// A likely cause of a 401 for this setup.
-    fn auth_hint(&self) -> &'static str {
-        match (self.is_cloud(), self.email.is_empty()) {
-            (true, true) => {
-                " Jira Cloud needs your Atlassian account email together with an API token: enter the email in Settings → JIRA."
-            }
-            (true, false) => {
-                " Check that the email is the one of your Atlassian account and that the token is a classic API token (id.atlassian.com → Security → \"Create API token\", not \"with scopes\"); scoped tokens do not work with the site URL."
-            }
-            (false, false) => {
-                " For a personal access token (Jira Server/Data Center), leave the email empty; with an email, the token is sent as a password."
-            }
-            (false, true) => {
-                " Check that the personal access token is valid and not expired (JIRA → Profile → Personal Access Tokens)."
-            }
-        }
-    }
-
-    /// The user the token belongs to (connection test).
-    pub fn myself(&self) -> Result<User> {
-        Ok(user(&self.get("/rest/api/2/myself")?).unwrap_or_default())
-    }
-
-    /// Resolves configured people fields (names as shown in JIRA, or ids like
-    /// `customfield_10042`) to field ids, using JIRA's field list.
-    pub fn people_fields(&self, configured: &[String]) -> Result<PeopleFields> {
-        let configured: Vec<&str> = configured
-            .iter()
-            .map(|f| f.trim())
-            .filter(|f| !f.is_empty())
-            .collect();
-        if configured.is_empty() {
-            return Ok(PeopleFields::default());
-        }
-        let list = self.get("/rest/api/2/field")?;
-        Ok(resolve_fields(
-            &configured,
-            list.as_array().map(Vec::as_slice).unwrap_or(&[]),
-        ))
-    }
-
-    pub fn issue(&self, key: &str, people_fields: &[PeopleField]) -> Result<Issue> {
-        let mut fields = FIELDS.to_string();
-        for field in people_fields {
-            fields.push(',');
-            fields.push_str(&field.id);
-        }
-        let value = self.get(&format!("/rest/api/2/issue/{key}?fields={fields}"))?;
-        Ok(parse_issue(key, &value, people_fields))
-    }
-}
-
-/// Error texts from a JIRA error response (`errorMessages`, `errors`,
-/// `message`); plain text bodies are shortened.
-fn jira_message(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    match serde_json::from_str::<Value>(body) {
-        Ok(v) => {
-            if let Some(messages) = v["errorMessages"].as_array() {
-                out.extend(
-                    messages
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string),
-                );
-            }
-            if let Some(errors) = v["errors"].as_object() {
-                out.extend(
-                    errors
-                        .iter()
-                        .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}: {v}"))),
-                );
-            }
-            if let Some(message) = v["message"].as_str() {
-                out.push(message.to_string());
-            }
-        }
-        Err(_) => {
-            // HTML login pages etc.: only short plain-text answers are useful.
-            let text = body.trim();
-            if !text.is_empty() && !text.starts_with('<') {
-                out.push(text.chars().take(200).collect());
-            }
-        }
-    }
-    out.retain(|m| !m.trim().is_empty());
-    out
-}
-
-/// An HTTP agent using the system's certificate store (so company CAs work).
-fn agent() -> ureq::Agent {
-    use ureq::tls::{Certificate, RootCerts, TlsConfig};
-    let native = rustls_native_certs::load_native_certs();
-    let certs: Vec<Certificate<'static>> = native
-        .certs
+/// Resolves configured people fields (names as shown in JIRA, or ids like
+/// `customfield_10042`) to field ids, using JIRA's field list.
+pub fn people_fields(client: &Client, configured: &[String]) -> Result<PeopleFields> {
+    let configured: Vec<&str> = configured
         .iter()
-        .map(|c| Certificate::from_der(c.as_ref()).to_owned())
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
         .collect();
-    // ring instead of rustls' default aws-lc-rs keeps the static musl release
-    // builds simple. ring lacks post-quantum key exchange (hence the
-    // deprecation); classic TLS 1.3 is fine for talking to a JIRA server.
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let tls = TlsConfig::builder()
-        .root_certs(RootCerts::new_with_certs(&certs))
-        .unversioned_rustls_crypto_provider(Arc::new(provider))
-        .build();
-    ureq::Agent::config_builder()
-        .tls_config(tls)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .user_agent(format!("medusa/{}", crate::server::VERSION))
-        .build()
-        .into()
-}
-
-fn text(v: &Value, path: &[&str]) -> String {
-    path.iter()
-        .try_fold(v, |v, key| v.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn user(v: &Value) -> Option<User> {
-    if !v.is_object() {
-        return None;
+    if configured.is_empty() {
+        return Ok(PeopleFields::default());
     }
-    let id = [
-        text(v, &["accountId"]),
-        text(v, &["name"]),
-        text(v, &["key"]),
-    ]
-    .into_iter()
-    .find(|s| !s.is_empty())
-    .unwrap_or_default();
-    Some(User {
-        name: text(v, &["displayName"]),
-        email: text(v, &["emailAddress"]),
-        id,
-    })
+    let list = client.get("/rest/api/2/field")?;
+    Ok(resolve_fields(
+        &configured,
+        list.as_array().map(Vec::as_slice).unwrap_or(&[]),
+    ))
+}
+
+pub fn issue(client: &Client, key: &str, people_fields: &[PeopleField]) -> Result<Issue> {
+    let mut fields = FIELDS.to_string();
+    for field in people_fields {
+        fields.push(',');
+        fields.push_str(&field.id);
+    }
+    let value = client.get(&format!("/rest/api/2/issue/{key}?fields={fields}"))?;
+    Ok(parse_issue(key, &value, people_fields))
 }
 
 /// Matches configured names (case-insensitive) or ids against JIRA's field
@@ -512,7 +263,7 @@ pub fn refresh(
     key: &str,
     now: u64,
 ) -> Issue {
-    match client.issue(key, people_fields) {
+    match issue(client, key, people_fields) {
         Ok(mut issue) => {
             if issue.key.is_empty() {
                 issue.key = key.to_string();
@@ -546,27 +297,6 @@ pub fn people_of(issue: &Issue, today: &str) -> Vec<people::Person> {
             last_seen: today.to_string(),
         })
         .collect()
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(CHARS[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -659,7 +389,7 @@ mod tests {
         assert!(
             setup_problem(&home, &config)
                 .unwrap()
-                .contains("enter a JIRA token")
+                .contains("enter a token for JIRA")
         );
         crate::paths::write_secret(&home.secret_file("jira_token"), "from-file\n").unwrap();
         assert_eq!(token(&home, &config).as_deref(), Some("from-file"));
@@ -684,9 +414,9 @@ mod tests {
         assert!(
             setup_problem(&home, &config)
                 .unwrap()
-                .contains("enter the JIRA URL")
+                .contains("enter the URL of JIRA")
         );
-        assert!(Client::with_token(&config, "t").is_none());
+        assert!(client_with_token(&config, "t").is_none());
     }
 
     #[test]
@@ -738,29 +468,5 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(names, vec!["Jane Doe", "Bob", "Eve"]);
-    }
-
-    #[test]
-    fn error_messages() {
-        assert_eq!(
-            jira_message(r#"{"errorMessages":["Issue does not exist"],"errors":{"x":"bad"}}"#),
-            vec!["Issue does not exist", "x: bad"]
-        );
-        assert_eq!(
-            jira_message(r#"{"message":"Client must be authenticated"}"#),
-            vec!["Client must be authenticated"]
-        );
-        assert_eq!(jira_message("Unauthorized"), vec!["Unauthorized"]);
-        assert!(jira_message("<html>login</html>").is_empty());
-        assert!(jira_message("").is_empty());
-    }
-
-    #[test]
-    fn base64_encoding() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"me@example.com:tok"), "bWVAZXhhbXBsZS5jb206dG9r");
     }
 }

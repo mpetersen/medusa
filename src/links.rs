@@ -27,6 +27,8 @@ pub struct Link {
     pub title: String,
     pub url: String,
     pub kind: String,
+    /// Author names, e.g. of a wiki page (`- authors: Jane Doe, Bob`).
+    pub authors: Vec<String>,
     /// Markdown, may span several lines.
     pub description: String,
     pub todos: Vec<Todo>,
@@ -98,6 +100,10 @@ pub fn parse_section(lines: &[String]) -> (Vec<Link>, Vec<String>) {
                     link.kind = value.trim().to_string();
                     ctx = Ctx::None;
                 }
+                "authors" | "author" => {
+                    link.authors = split_names(value);
+                    ctx = Ctx::None;
+                }
                 "description" => {
                     link.description = value.trim().to_string();
                     ctx = Ctx::Description;
@@ -145,6 +151,17 @@ pub fn parse_section(lines: &[String]) -> (Vec<Link>, Vec<String>) {
         }
     }
     (links, notes)
+}
+
+/// Comma-separated names, trimmed, without empties and duplicates.
+pub fn split_names(value: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 /// Parses `[Title](url)`, `<url>` or a bare URL.
@@ -214,6 +231,9 @@ pub fn render_section(links: &[Link], notes: &[String]) -> String {
         out.push('\n');
         if !link.kind.is_empty() {
             out.push_str(&format!("  - kind: {}\n", link.kind));
+        }
+        if !link.authors.is_empty() {
+            out.push_str(&format!("  - authors: {}\n", link.authors.join(", ")));
         }
         if !link.description.trim().is_empty() {
             out.push_str("  - description:\n");
@@ -286,6 +306,7 @@ mod tests {
     - jane
 - <https://example.atlassian.net/browse/AUTH-1>
   - kind: jira
+  - author: Rita Reporter
 - [Spaces](<https://example.com/a (b)>)
   - description: Inline description
 
@@ -321,6 +342,7 @@ A loose paragraph.
         assert_eq!(a.todos[2].text, "Call (Jane) about it");
         assert_eq!(a.extra, vec!["- monitor: true", "- owners:\n  - jane"]);
         assert_eq!(links[1].title, "");
+        assert_eq!(links[1].authors, vec!["Rita Reporter"]);
         assert_eq!(links[1].url, "https://example.atlassian.net/browse/AUTH-1");
         assert_eq!(links[2].url, "https://example.com/a (b)");
         assert_eq!(links[2].description, "Inline description");
@@ -339,7 +361,10 @@ A loose paragraph.
         ));
         assert!(rendered.contains("  - description:\n    Target architecture.\n\n    Second"));
         assert!(rendered.contains("  - monitor: true\n  - owners:\n    - jane\n"));
-        assert!(rendered.contains("- <https://example.atlassian.net/browse/AUTH-1>\n"));
+        assert!(rendered.contains(
+            "- <https://example.atlassian.net/browse/AUTH-1>\n  - kind: jira\n  - authors: Rita Reporter\n"
+        ));
+        assert_eq!(split_names(" a, b ,, a "), vec!["a", "b"]);
         assert_eq!(render_section(&[], &[]), "");
     }
 

@@ -18,6 +18,20 @@ pub struct Config {
     pub roles: RolesConfig,
     pub dates: DatesConfig,
     pub jira: JiraConfig,
+    pub wiki: WikiConfig,
+}
+
+/// Wiki (Confluence) integration. The token is read from `token_env` if set,
+/// else from `~/.medusa/secrets/wiki_token`. Without an own token, a wiki on
+/// the same host as JIRA uses the JIRA credentials.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WikiConfig {
+    /// e.g. `https://acme.atlassian.net/wiki` or `https://wiki.example.com`.
+    pub base_url: String,
+    /// Account email for Confluence Cloud; empty for a personal access token.
+    pub email: String,
+    pub token_env: String,
 }
 
 /// JIRA integration. The token itself is a secret: it is read from the
@@ -94,6 +108,7 @@ impl Default for Config {
             roles: RolesConfig::default(),
             dates: DatesConfig::default(),
             jira: JiraConfig::default(),
+            wiki: WikiConfig::default(),
         }
     }
 }
@@ -173,6 +188,10 @@ impl Config {
         let jira = self.jira.base_url.trim();
         if !jira.is_empty() && !(jira.starts_with("https://") || jira.starts_with("http://")) {
             bail!("the JIRA URL must start with https://");
+        }
+        let wiki = self.wiki.base_url.trim();
+        if !wiki.is_empty() && !(wiki.starts_with("https://") || wiki.starts_with("http://")) {
+            bail!("the wiki URL must start with https://");
         }
         if self.jira.refresh_minutes < 5 {
             bail!("JIRA refresh interval must be at least 5 minutes");

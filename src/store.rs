@@ -87,12 +87,17 @@ pub struct LinkDto {
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub todos: Vec<TodoDto>,
     /// Cached JIRA data (output only; filled in by the server).
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub jira: Option<crate::jira::Issue>,
+    /// Cached wiki page data (output only; filled in by the server).
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub wiki: Option<crate::wiki::Page>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -147,6 +152,7 @@ pub struct Scan {
     pub issues: Vec<ScanIssue>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
     ignore: Vec<String>,
@@ -310,9 +316,11 @@ impl Store {
                     },
                     title: l.title,
                     url: l.url,
+                    authors: l.authors,
                     description: l.description,
                     todos: l.todos.into_iter().map(todo_dto).collect(),
                     jira: None,
+                    wiki: None,
                 })
                 .collect(),
             todos: doc.todos.into_iter().map(todo_dto).collect(),
@@ -404,6 +412,33 @@ impl Store {
             .to_string();
         self.move_dir(id, &new_id)?;
         self.load(&new_id)
+    }
+
+    /// Fills empty link titles and authors from fetched metadata (`lookup` by
+    /// URL and kind) and writes the project if anything changed. Values that
+    /// are set (e.g. by the user) are never overwritten.
+    pub fn fill_link_metadata(&self, id: &str, lookup: &LinkLookup<'_>) -> Result<bool> {
+        validate_rel(id, "project id")?;
+        let file = self.dir_of(id).join(PROJECT_FILE);
+        let mut doc = ProjectDoc::parse(
+            &std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?,
+        )?;
+        let mut changed = false;
+        for link in &mut doc.links {
+            let kind = if link.kind.is_empty() {
+                detect_link_kind(&link.url).to_string()
+            } else {
+                link.kind.clone()
+            };
+            if let Some(meta) = lookup(&link.url, &kind) {
+                changed |= fill(&mut link.title, &mut link.authors, &meta);
+            }
+        }
+        if changed {
+            write_atomic(&file, doc.render()?.as_bytes())?;
+        }
+        Ok(changed)
     }
 
     /// Creates an (empty) group folder.
@@ -568,6 +603,7 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
             k => k.into(),
         };
         link.description = link.description.trim().replace("\r\n", "\n");
+        link.authors = crate::links::split_names(&link.authors.join(","));
         clean_todos(&mut link.todos)?;
     }
     clean_todos(&mut input.todos)?;
@@ -634,6 +670,7 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
                 title: l.title.clone(),
                 url: l.url.clone(),
                 kind: l.kind.clone(),
+                authors: l.authors.clone(),
                 description: l.description.clone(),
                 todos: merge_todos(
                     &l.todos,
@@ -692,6 +729,44 @@ fn is_empty_tree(dir: &Path) -> Result<bool> {
         Ok(true)
     }
     walk(dir, 0)
+}
+
+/// Fetched metadata of a link (e.g. from JIRA or the wiki).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LinkMeta {
+    pub title: String,
+    pub authors: Vec<String>,
+}
+
+/// Looks up fetched metadata by link URL and kind.
+pub type LinkLookup<'a> = dyn Fn(&str, &str) -> Option<LinkMeta> + 'a;
+
+/// Fills an empty title / empty authors; returns true if anything changed.
+fn fill(title: &mut String, authors: &mut Vec<String>, meta: &LinkMeta) -> bool {
+    let mut changed = false;
+    if title.trim().is_empty() && !meta.title.trim().is_empty() {
+        *title = meta.title.trim().to_string();
+        changed = true;
+    }
+    if authors.is_empty() && !meta.authors.is_empty() {
+        *authors = meta.authors.clone();
+        changed = true;
+    }
+    changed
+}
+
+/// Like [`Store::fill_link_metadata`], for links coming from the UI before
+/// they are saved.
+pub fn fill_input_links(links: &mut [LinkDto], lookup: &LinkLookup<'_>) {
+    for link in links {
+        let kind = match link.kind.trim() {
+            "" | "auto" => detect_link_kind(&link.url).to_string(),
+            k => k.to_string(),
+        };
+        if let Some(meta) = lookup(link.url.trim(), &kind) {
+            fill(&mut link.title, &mut link.authors, &meta);
+        }
+    }
 }
 
 /// Normalizes todos from the UI: drops empty ones, fills in the created and
@@ -1274,6 +1349,49 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(")\n  A note\n"), "{text}");
+    }
+
+    #[test]
+    fn fills_link_metadata_only_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let mut new = input("X", "");
+        new.links = vec![
+            LinkDto {
+                url: "https://acme.atlassian.net/browse/A-1".into(),
+                ..Default::default()
+            },
+            LinkDto {
+                url: "https://acme.atlassian.net/browse/A-2".into(),
+                title: "Mine".into(),
+                ..Default::default()
+            },
+            LinkDto {
+                url: "https://example.com".into(),
+                ..Default::default()
+            },
+        ];
+        s.create(new.clone()).unwrap();
+        let lookup = |url: &str, kind: &str| {
+            (kind == "jira").then(|| LinkMeta {
+                title: format!("Fetched {}", &url[url.len() - 3..]),
+                authors: vec!["Rita".into()],
+            })
+        };
+        assert!(s.fill_link_metadata("X", &lookup).unwrap());
+        assert!(!s.fill_link_metadata("X", &lookup).unwrap());
+        let p = s.load("X").unwrap();
+        let titles: Vec<_> = p.links.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!(titles, vec!["Fetched A-1", "Mine", ""]);
+        assert_eq!(p.links[1].authors, vec!["Rita"]);
+        assert!(p.links[2].authors.is_empty());
+        let text = std::fs::read_to_string(dir.path().join("X/project.md")).unwrap();
+        assert!(text.contains("- [Fetched A-1](https://acme.atlassian.net/browse/A-1)\n  - kind: jira\n  - authors: Rita\n"), "{text}");
+
+        let mut links = new.links.clone();
+        fill_input_links(&mut links, &lookup);
+        assert_eq!(links[0].title, "Fetched A-1");
+        assert_eq!(links[1].title, "Mine");
     }
 
     #[test]

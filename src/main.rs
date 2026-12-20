@@ -1,3 +1,4 @@
+mod atlassian;
 mod config;
 mod jira;
 mod links;
@@ -9,6 +10,7 @@ mod server;
 mod service;
 mod store;
 mod todos;
+mod wiki;
 
 use std::io::Write;
 

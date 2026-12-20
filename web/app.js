@@ -773,10 +773,11 @@ async function viewProject(id) {
       tags: p.tags,
       description: p.description,
       todos: p.todos.map(({ text, done, due, created, completed }) => ({ text, done, due, created, completed })),
-      links: p.links.map(({ title, url, kind, description, todos }) => ({
+      links: p.links.map(({ title, url, kind, authors, description, todos }) => ({
         title,
         url,
         kind,
+        authors: authors || [],
         description,
         todos: todos.map(({ text, done, due, created, completed }) => ({ text, done, due, created, completed })),
       })),
@@ -1225,7 +1226,9 @@ async function viewProject(id) {
   /** Title line of a link; JIRA links lead with their issue key. */
   function linkTitleRow(l) {
     const key = l.kind === "jira" ? jiraKey(l.url) : "";
-    const title = l.title || l.jira?.summary || "";
+    // The title is filled in from JIRA / the wiki when empty; until the server
+    // has saved it, show the fetched one.
+    const title = l.title || l.jira?.summary || l.wiki?.title || "";
     return h(
       "span",
       { class: "item-title-row" },
@@ -1234,50 +1237,69 @@ async function viewProject(id) {
     );
   }
 
-  /** The line below a link's title: the JIRA summary if the link has its own title, else the host. */
-  function linkSubline(l) {
-    const summary = l.jira?.summary;
-    if (l.title && summary && summary !== l.title) return h("span", { class: "item-sub", title: summary }, summary);
-    return h("span", { class: "item-sub" }, hostOf(l.url));
+  /** A person as a small avatar and name (JIRA assignee, link authors). */
+  function personChip(name, { title = name, cls = "" } = {}) {
+    return h(
+      "span",
+      { class: `person-chip ${cls}`, title },
+      name ? h("span", { class: "avatar mini", "aria-hidden": "true" }, initials(name)) : null,
+      name || "Unassigned",
+    );
   }
 
   /** Status, assignee and more of a JIRA link (cached data from the server). */
   function jiraInfo(l) {
     const j = l.jira;
-    if (!j) return null;
+    if (!j) return [];
     const parts = [];
     if (j.status) parts.push(h("span", { class: `jira-status cat-${j.status_category || "new"}` }, j.status));
     if (j.summary || j.status) {
-      const who = j.assignee?.name || j.assignee?.email;
-      parts.push(
-        h(
-          "span",
-          { class: `jira-assignee ${who ? "" : "unassigned"}`, title: who ? `Assignee: ${who}${j.assignee.email ? ` <${j.assignee.email}>` : ""}` : "Unassigned" },
-          who ? h("span", { class: "avatar mini", "aria-hidden": "true" }, initials(who)) : null,
-          who || "Unassigned",
-        ),
-      );
+      const who = j.assignee?.name || j.assignee?.email || "";
+      parts.push(personChip(who, { title: who ? `Assignee: ${who}` : "Unassigned", cls: who ? "" : "unassigned" }));
     }
     const meta = [j.issue_type, j.priority].filter(Boolean).join(" · ");
     if (meta) parts.push(h("span", { class: "jira-meta" }, meta));
     if (j.due) parts.push(h("span", { class: `todo-due ${dateTone(j.due)}`, title: `Due ${formatDate(j.due)}` }, `due ${relativeDate(j.due)}`));
-    return h(
-      "div",
-      { class: "jira-info" },
-      parts,
-      j.error ? h("span", { class: "jira-error", title: j.error }, `⚠ ${j.error}`) : null,
-      j.fetched_at ? h("span", { class: "jira-fetched", title: new Date(j.fetched_at * 1000).toLocaleString() }, `updated ${relativeTime(j.fetched_at)}`) : null,
-    );
+    return parts;
   }
 
-  const isOnJira = (l) => l.kind === "jira" && jiraKey(l.url) && st.jira?.base_url && hostOf(l.url).toLowerCase() === hostOf(st.jira.base_url).toLowerCase();
+  /** The info line of a link: JIRA data, authors, fetch errors and age. */
+  function linkInfo(l) {
+    const fetched = l.jira || l.wiki;
+    const authors = l.authors?.length ? l.authors : (l.wiki?.authors || []).map((a) => a.name).filter(Boolean);
+    const parts = [
+      ...(l.kind === "jira" ? jiraInfo(l) : []),
+      ...authors.map((a) => personChip(a, { title: `Author: ${a}` })),
+    ];
+    if (fetched?.error) parts.push(h("span", { class: "link-error", title: fetched.error }, `⚠ ${fetched.error}`));
+    if (fetched?.fetched_at && (l.kind === "jira" || fetched.error)) {
+      parts.push(h("span", { class: "link-fetched", title: new Date(fetched.fetched_at * 1000).toLocaleString() }, `updated ${relativeTime(fetched.fetched_at)}`));
+    }
+    return parts.length ? h("div", { class: "link-info" }, parts) : null;
+  }
 
-  /** Fetches a JIRA link's issue now and shows the result in its row. */
-  async function refreshJira(l, li, button) {
+  const sameHost = (url, base) => !!base && hostOf(url).toLowerCase() === hostOf(base).toLowerCase();
+  const isOnJira = (l) => l.kind === "jira" && !!jiraKey(l.url) && sameHost(l.url, st.jira?.base_url);
+  const isOnWiki = (l) => l.kind === "wiki" && sameHost(l.url, st.wiki?.base_url);
+
+  /**
+   * Fetches a link's data now (JIRA issue or wiki page). The server fills an
+   * empty title and empty authors into the project; the same is done here.
+   */
+  async function refreshLink(l) {
+    const r = await api("POST", "/api/links/refresh", { url: l.url, kind: l.kind, id: currentId });
+    if (r.jira) l.jira = r.jira;
+    if (r.wiki) l.wiki = r.wiki;
+    if (!l.title && r.title) l.title = r.title;
+    if (!l.authors?.length && r.authors?.length) l.authors = r.authors;
+    return r.jira || r.wiki;
+  }
+
+  async function refreshLinkButton(l, li, button) {
     button?.classList.add("spinning");
     try {
-      l.jira = await api("POST", "/api/jira/refresh", { url: l.url });
-      if (l.jira.error) toast(`JIRA: ${l.jira.error}`, "error");
+      const data = await refreshLink(l);
+      if (data?.error) toast(`${l.kind === "jira" ? "JIRA" : "Wiki"}: ${data.error}`, "error");
     } catch (e) {
       toast(e.message, "error");
     } finally {
@@ -1293,7 +1315,7 @@ async function viewProject(id) {
       cls: "links",
       empty: "No links yet.",
       add: "+ Add link",
-      blank: () => ({ title: "", url: "", kind: "", description: "", todos: [] }),
+      blank: () => ({ title: "", url: "", kind: "", authors: [], description: "", todos: [] }),
       groups: { of: (l) => l.kind || "other", label: (k) => LINK_KIND_LABELS[k] || k, order: LINK_KINDS },
       view: (l) => [
         h("span", { class: "item-icon", title: l.kind || "link" }, KIND_ICONS[l.kind] || "🔗"),
@@ -1301,30 +1323,35 @@ async function viewProject(id) {
           "span",
           { class: "item-main" },
           linkTitleRow(l),
-          linkSubline(l),
-          l.kind === "jira" ? jiraInfo(l) : null,
+          h("span", { class: "item-sub" }, hostOf(l.url)),
+          linkInfo(l),
           l.description ? h("div", { class: "link-description" }, renderMarkdown(l.description)) : null,
         ),
         todoList(l),
       ],
       actions: (l, row) =>
-        l.kind === "jira" && jiraKey(l.url)
+        (l.kind === "jira" && jiraKey(l.url)) || l.kind === "wiki"
           ? h(
               "button",
               {
                 type: "button",
                 class: "icon-button edit refresh",
-                title: "Refresh from JIRA",
-                "aria-label": "Refresh from JIRA",
+                title: l.kind === "jira" ? "Refresh from JIRA" : "Refresh from the wiki",
+                "aria-label": "Refresh",
                 onmousedown: (e) => e.preventDefault(),
-                onclick: (e) => refreshJira(l, row(), e.currentTarget),
+                onclick: (e) => refreshLinkButton(l, row(), e.currentTarget),
               },
               "↻",
             )
           : null,
       editor: (d) => {
         const url = h("input", { type: "url", value: d.url, placeholder: "https://…" });
-        const title = h("input", { type: "text", value: d.title, placeholder: "Optional" });
+        const title = h("input", { type: "text", value: d.title, placeholder: "Optional; JIRA and wiki links: fetched if empty" });
+        const authors = h("input", {
+          type: "text",
+          value: (d.authors || []).join(", "),
+          placeholder: "Optional, comma-separated; wiki/JIRA: fetched if empty",
+        });
         const kind = h(
           "select",
           {},
@@ -1337,16 +1364,24 @@ async function viewProject(id) {
           fields: [
             field("URL", url),
             h("div", { class: "field-row" }, field("Title", title), field("Kind", kind)),
+            field("Authors", authors),
             field("Description", description),
           ],
-          read: () => ({
-            url: url.value.trim(),
-            title: title.value.trim(),
-            kind: kind.value,
-            description: description.value.trim(),
-            todos: d.todos || [],
-            jira: url.value.trim() === d.url ? d.jira : undefined,
-          }),
+          read: () => {
+            const names = [...new Set(authors.value.split(",").map((a) => a.trim()).filter(Boolean))];
+            const sameUrl = url.value.trim() === d.url;
+            return {
+              url: url.value.trim(),
+              title: title.value.trim(),
+              kind: kind.value,
+              // Keep the array if unchanged, so the editor does not see a change.
+              authors: names.join("\n") === (d.authors || []).join("\n") ? d.authors || [] : names,
+              description: description.value.trim(),
+              todos: d.todos || [],
+              jira: sameUrl ? d.jira : undefined,
+              wiki: sameUrl ? d.wiki : undefined,
+            };
+          },
         };
       },
       isEmpty: (v) => !v.url && !v.title,
@@ -1748,25 +1783,24 @@ async function viewProject(id) {
         h("p", { class: "muted path" }, `${root}/${p.id}/project.md`),
       ),
     );
-    fetchUnfetchedJira();
+    fetchUnfetchedLinks();
   }
 
-  // JIRA links that were never fetched (e.g. just added) are fetched right
-  // away, once per page; everything else is refreshed in the background by
-  // the server.
-  const jiraAttempted = new Set();
-  function fetchUnfetchedJira() {
-    if (!st.jira?.ready || readOnly) return;
-    const todo = p.links.filter((l) => isOnJira(l) && !l.jira && !jiraAttempted.has(l.url));
+  // Links that were never fetched (e.g. just added) are fetched right away,
+  // once per page: JIRA links, and wiki links without title or authors.
+  // Everything else is refreshed in the background by the server.
+  const fetchAttempted = new Set();
+  function fetchUnfetchedLinks() {
+    if (readOnly) return;
+    const todo = p.links.filter(
+      (l) =>
+        !fetchAttempted.has(l.url) &&
+        ((st.jira?.ready && isOnJira(l) && !l.jira) ||
+          (st.wiki?.ready && isOnWiki(l) && !l.wiki && (!l.title || !l.authors?.length))),
+    );
     if (!todo.length) return;
-    todo.forEach((l) => jiraAttempted.add(l.url));
-    Promise.all(
-      todo.map((l) =>
-        api("POST", "/api/jira/refresh", { url: l.url })
-          .then((j) => (l.jira = j))
-          .catch(() => {}),
-      ),
-    ).then(() => {
+    todo.forEach((l) => fetchAttempted.add(l.url));
+    Promise.all(todo.map((l) => refreshLink(l).catch(() => {}))).then(() => {
       const samePage = location.hash === projectHref(currentId);
       if (samePage && todo.some((l) => p.links.includes(l)) && !openEditors && !inflight && !pending) render();
     });
@@ -1823,6 +1857,18 @@ async function viewSettings() {
   const jiraPeopleFields = autosize(h("textarea", { rows: 4, placeholder: "PdM Lead\nArchitect\nEngineering Lead\nPgM Lead" }));
   jiraPeopleFields.value = (config.jira.people_fields || []).join("\n");
 
+  const wikiUrl = h("input", { type: "url", value: config.wiki.base_url, placeholder: "https://acme.atlassian.net/wiki" });
+  const wikiEmail = h("input", { type: "email", value: config.wiki.email, placeholder: "you@example.com (Confluence Cloud only)" });
+  const wikiToken = h("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: st.wiki.token_stored ? "•••••••• stored — type to replace" : "Optional if the wiki is on the JIRA site",
+  });
+  const wikiTokenEnv = h("input", { type: "text", value: config.wiki.token_env, placeholder: "Optional, e.g. MEDUSA_WIKI_TOKEN" });
+  const wikiTokenField = h("label", {});
+  const syncWikiTokenSource = () => wikiTokenField.classList.toggle("hidden", !!wikiTokenEnv.value.trim());
+  wikiTokenEnv.addEventListener("input", syncWikiTokenSource);
+
   const lines = (el) => el.value.split("\n").map((s) => s.trim()).filter(Boolean);
 
   /** Saves the form; returns false on errors (already reported). */
@@ -1843,7 +1889,17 @@ async function viewSettings() {
       refresh_minutes: Number(jiraMinutes.value) || 60,
       people_fields: lines(jiraPeopleFields),
     };
+    next.wiki = {
+      ...next.wiki,
+      base_url: wikiUrl.value.trim().replace(/\/+$/, ""),
+      email: wikiEmail.value.trim(),
+      token_env: wikiTokenEnv.value.trim(),
+    };
     try {
+      if (wikiToken.value.trim() && !wikiTokenEnv.value.trim()) {
+        await api("PUT", "/api/secrets/wiki_token", { value: wikiToken.value.trim() });
+        wikiToken.value = "";
+      }
       if (jiraToken.value.trim() && !jiraTokenEnv.value.trim()) {
         await api("PUT", "/api/secrets/jira_token", { value: jiraToken.value.trim() });
         jiraToken.value = "";
@@ -1893,6 +1949,36 @@ async function viewSettings() {
       toast(err.message, "error");
     } finally {
       button.disabled = false;
+    }
+  }
+
+  /** Tests the wiki values in the form as they are (nothing is saved). */
+  async function testWiki(e) {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      const me = await api("POST", "/api/wiki/test", {
+        base_url: wikiUrl.value.trim().replace(/\/+$/, ""),
+        email: wikiEmail.value.trim(),
+        token_env: wikiTokenEnv.value.trim(),
+        token: wikiToken.value.trim(),
+      });
+      toast(`Connected to the wiki as ${me.name || me.email || me.id}. Save the settings to use it.`);
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function removeWikiToken() {
+    if (!confirm("Remove the stored wiki token?")) return;
+    try {
+      await api("PUT", "/api/secrets/wiki_token", { value: "" });
+      toast("Wiki token removed");
+      route();
+    } catch (err) {
+      toast(err.message, "error");
     }
   }
 
@@ -1977,6 +2063,30 @@ async function viewSettings() {
     h(
       "section",
       { class: "panel" },
+      h("h2", { class: "panel-title" }, "Wiki (Confluence)"),
+      h("p", { class: "muted small" }, "For wiki links, Medusa fetches the page title and authors (only if the link has none yet)."),
+      st.wiki.problem ? h("p", { class: "notice warn small" }, `The wiki is not working yet: ${st.wiki.problem}.`) : null,
+      h("label", {}, "Wiki URL", wikiUrl, h("small", {}, "Confluence Cloud: your site with /wiki. Links to other hosts are not fetched.")),
+      h("label", {}, "Email", wikiEmail, h("small", {}, "Confluence Cloud: your account email. Server/Data Center: leave empty and use a personal access token.")),
+      (wikiTokenField.replaceChildren(
+        "Token",
+        wikiToken,
+        h(
+          "small",
+          {},
+          st.wiki.credentials === "jira"
+            ? "No wiki token: the wiki is on the JIRA site, so the JIRA credentials are used. "
+            : "Stored in ~/.medusa/secrets/wiki_token. If the wiki is on the same site as JIRA, this can stay empty. ",
+          st.wiki.token_stored ? h("button", { type: "button", class: "link-button danger inline", onclick: removeWikiToken }, "Remove token") : null,
+        ),
+      ),
+      wikiTokenField),
+      h("label", {}, "Token from environment variable", wikiTokenEnv, h("small", {}, "Optional. If set, the token is read only from this variable (define it in ~/.medusa/medusa.env).")),
+      h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testWiki }, "Test connection")),
+    ),
+    h(
+      "section",
+      { class: "panel" },
       h("h2", { class: "panel-title" }, "Server"),
       h("label", {}, "Port", port),
       h(
@@ -1990,6 +2100,7 @@ async function viewSettings() {
   );
 
   syncTokenSource();
+  syncWikiTokenSource();
   setView(
     "settings",
     h(

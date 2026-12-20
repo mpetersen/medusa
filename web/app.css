@@ -506,17 +506,17 @@ a.item-sub:hover { color: var(--accent-text); }
 
 /* --- JIRA ------------------------------------------------------------------------- */
 
-.jira-info { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; margin-top: 0.3rem; font-size: var(--fs-small); color: var(--muted); }
+.link-info { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; margin-top: 0.3rem; font-size: var(--fs-small); color: var(--muted); }
 .jira-status { font-weight: 600; padding: 0.05rem 0.5rem; border-radius: 999px; white-space: nowrap; }
 .jira-status.cat-new { background: var(--neutral-soft); color: var(--muted); }
 .jira-status.cat-indeterminate { background: var(--accent-soft); color: var(--accent-text); }
 .jira-status.cat-done { background: var(--done-soft); color: var(--done-text); }
-.jira-assignee { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--text); white-space: nowrap; }
-.jira-assignee.unassigned { color: var(--faint); font-style: italic; }
+.person-chip { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--text); white-space: nowrap; }
+.person-chip.unassigned { color: var(--faint); font-style: italic; }
 .avatar.mini { width: 1.35rem; height: 1.35rem; font-size: 0.6rem; }
 .jira-meta { white-space: nowrap; }
-.jira-fetched { color: var(--faint); white-space: nowrap; }
-.jira-error { color: var(--error-text); overflow-wrap: anywhere; }
+.link-fetched { color: var(--faint); white-space: nowrap; }
+.link-error { color: var(--error-text); overflow-wrap: anywhere; }
 .icon-button.refresh { font-size: 1rem; }
 .icon-button.refresh.spinning { opacity: 1; animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
