@@ -9,6 +9,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_norway::Value;
 
+use crate::links::{self, Link, Todo};
+
 pub const PROJECT_FILE: &str = "project.md";
 
 pub const STATUSES: &[&str] = &["active", "on-hold"];
@@ -29,16 +31,82 @@ pub struct Person {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Link {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+/// A link as stored in the front matter by earlier versions. Read only: links
+/// are written to the `## Links` section of the body (see [`crate::links`]).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct LegacyLink {
+    #[serde(default, deserialize_with = "de_scalar_string")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_scalar_string")]
     pub url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "de_scalar_string")]
     pub kind: String,
-    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, deserialize_with = "de_scalar_string")]
+    pub description: String,
+    #[serde(default, deserialize_with = "de_null_vec")]
+    pub todos: Vec<LegacyTodo>,
+    #[serde(flatten, default)]
     pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct LegacyTodo {
+    #[serde(default, deserialize_with = "de_scalar_string")]
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default, deserialize_with = "de_scalar_string")]
+    pub due: String,
+    #[serde(default, deserialize_with = "de_scalar_string")]
+    pub created: String,
+    #[serde(default, deserialize_with = "de_scalar_string")]
+    pub completed: String,
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl LegacyLink {
+    fn into_link(self) -> Link {
+        Link {
+            title: self.title,
+            url: self.url,
+            kind: self.kind,
+            description: self.description,
+            todos: self
+                .todos
+                .into_iter()
+                .map(|t| Todo {
+                    text: t.text,
+                    done: t.done,
+                    created: t.created,
+                    due: t.due,
+                    completed: t.completed,
+                    extra: t
+                        .extra
+                        .into_iter()
+                        .map(|(k, v)| (k, inline_value(&v)))
+                        .collect(),
+                    notes: Vec::new(),
+                })
+                .collect(),
+            extra: self
+                .extra
+                .into_iter()
+                .map(|(k, v)| format!("- {k}: {}", inline_value(&v)))
+                .collect(),
+        }
+    }
+}
+
+/// A YAML value on a single line (scalars as is, everything else as JSON).
+fn inline_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
 }
 
 /// A dated milestone, e.g. `{ label: production, date: 2027-03-01 }`.
@@ -71,12 +139,9 @@ pub struct FrontMatter {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub people: Vec<Person>,
-    #[serde(
-        default,
-        deserialize_with = "de_null_vec",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub links: Vec<Link>,
+    /// Legacy links; moved to the `## Links` section when parsing.
+    #[serde(default, deserialize_with = "de_null_vec", skip_serializing)]
+    pub links: Vec<LegacyLink>,
     #[serde(
         default,
         deserialize_with = "de_null_vec",
@@ -205,8 +270,13 @@ pub fn detect_link_kind(url: &str) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProjectDoc {
     pub front: FrontMatter,
-    /// Markdown body without the leading `# Title` heading.
+    /// Markdown body without the leading `# Title` heading and without the
+    /// `## Links` section.
     pub description: String,
+    /// The `## Links` section.
+    pub links: Vec<Link>,
+    /// Lines of the links section that do not belong to a link (kept).
+    pub link_notes: Vec<String>,
 }
 
 impl ProjectDoc {
@@ -231,9 +301,20 @@ impl ProjectDoc {
                 body = body[first.len()..].trim_start_matches(['\n', '\r']);
             }
         }
+        let (description, section) = links::split_section(body);
+        let (mut links, link_notes) = section
+            .map(|lines| links::parse_section(&lines))
+            .unwrap_or_default();
+        for legacy in std::mem::take(&mut front.links) {
+            if !links.iter().any(|l| l.url == legacy.url) {
+                links.push(legacy.into_link());
+            }
+        }
         Ok(Self {
             front,
-            description: body.trim_end().to_string(),
+            description: description.trim().to_string(),
+            links,
+            link_notes,
         })
     }
 
@@ -246,6 +327,11 @@ impl ProjectDoc {
             out.push('\n');
             out.push_str(description);
             out.push('\n');
+        }
+        let section = links::render_section(&self.links, &self.link_notes);
+        if !section.is_empty() {
+            out.push('\n');
+            out.push_str(&section);
         }
         Ok(out)
     }
@@ -290,6 +376,16 @@ links:
     url: https://example.atlassian.net/browse/AUTH-1
     kind: jira
     monitor: true
+    description: Scope of the migration
+    todos:
+      - text: Ask about scope
+        done: false
+        due: 2027-01-05
+        created: 2026-12-20
+        priority: high
+      - text: Read epic
+        done: true
+        completed: 2026-12-21
 dates:
   - label: production
     date: 2027-03-01
@@ -314,7 +410,19 @@ Move all services to Okta.
         assert_eq!(doc.front.tags, vec!["security", "platform"]);
         assert_eq!(doc.front.people[0].role, "architect");
         assert!(doc.front.people[0].extra.contains_key("slack"));
-        assert!(doc.front.links[0].extra.contains_key("monitor"));
+        // Legacy front matter links are moved to the links section.
+        assert!(doc.front.links.is_empty());
+        let link = &doc.links[0];
+        assert_eq!(link.extra, vec!["- monitor: true"]);
+        assert_eq!(link.description, "Scope of the migration");
+        assert_eq!(link.todos.len(), 2);
+        assert_eq!(link.todos[0].due, "2027-01-05");
+        assert_eq!(
+            link.todos[0].extra,
+            vec![("priority".into(), "high".into())]
+        );
+        assert!(link.todos[1].done);
+        assert_eq!(link.todos[1].completed, "2026-12-21");
         assert_eq!(doc.front.dates[0].label, "production");
         assert_eq!(doc.front.dates[0].date, "2027-03-01");
         assert!(doc.front.dates[0].extra.contains_key("note"));
@@ -332,6 +440,10 @@ Move all services to Okta.
         let rendered = doc.render().unwrap();
         assert!(rendered.starts_with("---\ntitle: Auth Migration\n"));
         assert!(rendered.contains("\n---\n\n# Auth Migration\n\nMove all services"));
+        assert!(!rendered.contains("links:"), "{rendered}");
+        assert!(rendered.ends_with(
+            "- one\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n  - monitor: true\n"
+        ), "{rendered}");
         assert_eq!(ProjectDoc::parse(&rendered).unwrap(), doc);
     }
 

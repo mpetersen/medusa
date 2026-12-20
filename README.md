@@ -201,7 +201,7 @@ editor are picked up while Medusa is running.
 
 ```
 Auth Migration/
-├── project.md               # metadata, description, links, people
+├── project.md               # metadata, people, description, links
 ├── todos.md                 # todo list
 ├── meetings/                # one file per meeting series or one-off meeting
 │   ├── Weekly Sync.md
@@ -216,7 +216,9 @@ Auth Migration/
 ### `project.md` Example
 
 Structured data lives in YAML front matter (readable by Obsidian's Properties
-and Dataview); free text lives in the body.
+and Dataview); free text lives in the body. Links live in their own
+`## Links` section of the body, so they read naturally in Obsidian and their
+todos are regular Markdown tasks.
 
 ```markdown
 ---
@@ -232,17 +234,6 @@ people:
   - name: John Smith
     email: john.smith@example.com
     role: product-manager
-links:
-  - title: Architecture
-    url: https://wiki.example.com/display/ARCH/Auth+Migration
-    kind: wiki
-  - title: Epic
-    url: https://example.atlassian.net/browse/AUTH-123
-    kind: jira
-  - title: Kickoff thread
-    url: https://example.slack.com/archives/C0123/p1700000000000000
-    kind: slack
-    monitor: true
 dates:
   - label: testing
     date: 2027-01-15
@@ -255,6 +246,21 @@ checkin:
 # Auth Migration
 
 Move all internal services from the legacy auth server to Okta.
+
+## Links
+
+- [Architecture](https://wiki.example.com/display/ARCH/Auth+Migration)
+  - kind: wiki
+  - description:
+    Target architecture, still a draft.
+  - todos:
+    - [ ] Review section 3 (created: 2026-12-15, due: 2026-12-22)
+    - [x] Read the intro (created: 2026-12-15, done: 2026-12-16)
+- [Epic](https://example.atlassian.net/browse/AUTH-123)
+  - kind: jira
+- [Kickoff thread](https://example.slack.com/archives/C0123/p1700000000000000)
+  - kind: slack
+  - monitor: true
 ```
 
 ### Meeting File Example
@@ -334,6 +340,29 @@ later.
 Every link is clickable and opens in the default browser. Links are typed
 (`wiki`, `jira`, `slack`, `other`), detected automatically from the URL where
 possible. JIRA and Slack links are "intelligent" — see below.
+
+Besides title, type and URL, every link (of any type) has an optional
+**description** (Markdown, may span several lines) and a list of **todos**.
+Links are stored in the `## Links` section of `project.md` (see the example
+above):
+
+- One list item per link: `[Title](url)`, or `<url>` without a title.
+- Sub-items `kind:`, `description:` (text indented below it) and `todos:`
+  (tasks indented below it). Other sub-items, e.g. `monitor: true`, are kept.
+- Each todo is a task with its dates in parentheses:
+  `- [ ] text (created: 2026-12-15, due: 2026-12-22)`. `created` is set when
+  the todo is added, `done:` when it is checked off. `due` is optional.
+  Lines indented below a todo are kept as notes.
+- Medusa writes links grouped by kind (wiki, JIRA, Slack, other) and todos
+  ordered by creation date, and re-sorts after every edit. The section is
+  always written after the description.
+
+In the web UI, links are grouped by kind. Todos are shown below their link;
+clicking a todo turns it into a small form (text, due date), the checkbox
+marks it done. Project cards show the number of open todos.
+
+Links in the front matter (written by earlier versions) are still read and
+moved into the `## Links` section on the next save.
 
 ### JIRA
 
@@ -443,6 +472,9 @@ contain the raw message text plus the thread's top message.
 - Each todo links back to its source (Slack thread, meeting note, check-in).
 - Todos can have a due date and be completed in the web UI or directly in
   Obsidian.
+- Todos also have a created date.
+- Todos attached to a link live below that link in the `## Links` section of
+  `project.md` (see [Links](#links)); all other todos live in `todos.md`.
 - A global todo view aggregates todos across all active projects.
 
 ---

@@ -52,6 +52,7 @@ const enc = encodeURIComponent;
 const projectHref = (id) => `#/project/${enc(id)}`;
 const isSafeUrl = (url) => /^(https?|obsidian):\/\//i.test(url);
 const LINK_KINDS = ["wiki", "jira", "slack", "other"];
+const LINK_KIND_LABELS = { wiki: "Wiki", jira: "JIRA", slack: "Slack", other: "Other" };
 const KIND_ICONS = { wiki: "📄", jira: "🎫", slack: "💬", other: "🔗" };
 
 function externalLink(url, text, cls) {
@@ -173,6 +174,21 @@ function daysUntil(iso) {
   const t = new Date();
   return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(t.getFullYear(), t.getMonth(), t.getDate())) / 86400000);
 }
+
+/** Today in local time as `YYYY-MM-DD`. */
+function todayIso() {
+  const t = new Date();
+  return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
+}
+
+/** Todos in the order they were created (stable for equal dates). */
+const sortTodos = (todos) =>
+  todos
+    .map((t, i) => [t, i])
+    .sort((a, b) => (a[0].created || "9999").localeCompare(b[0].created || "9999") || a[1] - b[1])
+    .map(([t]) => t);
+
+const openTodoCount = (p) => p.links.reduce((n, l) => n + (l.todos || []).filter((t) => !t.done).length, 0);
 
 function formatDate(iso) {
   const [y, m, d] = iso.split("-").map(Number);
@@ -543,6 +559,7 @@ async function viewProjects() {
  */
 function projectCard(p, onTag, { showGroup = false } = {}) {
   const next = nextDate(p);
+  const todos = openTodoCount(p);
   const desc = p.description
     .replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, "")
     .replace(/[#*`>\[\]]/g, "")
@@ -559,7 +576,7 @@ function projectCard(p, onTag, { showGroup = false } = {}) {
     showGroup && p.group ? h("div", { class: "card-group" }, p.group) : null,
     desc ? h("p", { class: "card-desc" }, desc.slice(0, 240)) : null,
     p.tags.length ? h("div", { class: "card-tags" }, tagChips(p.tags, onTag)) : null,
-    next || p.links.length || p.people.length
+    next || todos || p.links.length || p.people.length
       ? h(
           "div",
           { class: "card-foot" },
@@ -574,6 +591,7 @@ function projectCard(p, onTag, { showGroup = false } = {}) {
           h(
             "span",
             { class: "card-links" },
+            todos ? h("span", { class: "todo-count", title: `${todos} open todo${todos === 1 ? "" : "s"}` }, `☐ ${todos}`) : null,
             p.links.slice(0, 5).map((l) => externalLink(l.url, KIND_ICONS[l.kind] || "🔗", "icon-link")),
             p.people.length ? h("span", { class: "people-count", title: p.people.map((x) => x.name || x.email).join(", ") }, `👤 ${p.people.length}`) : null,
           ),
@@ -683,7 +701,13 @@ async function viewProject(id) {
       status: p.status,
       tags: p.tags,
       description: p.description,
-      links: p.links.map(({ title, url, kind }) => ({ title, url, kind })),
+      links: p.links.map(({ title, url, kind, description, todos }) => ({
+        title,
+        url,
+        kind,
+        description,
+        todos: todos.map(({ text, done, due, created, completed }) => ({ text, done, due, created, completed })),
+      })),
       people: p.people.map(({ name, email, role }) => ({ name, email, role })),
       dates: p.dates.map(({ label, date }) => ({ label, date })),
     };
@@ -754,7 +778,12 @@ async function viewProject(id) {
     };
     if (!readOnly) {
       wrap.addEventListener("click", (e) => {
-        if (!wrap.classList.contains("editing") && !e.target.closest("a, button, select")) wrap.open();
+        // composedPath(), not e.target.closest(): a nested handler (e.g. a todo
+        // opening its own form) may already have detached the target.
+        const path = e.composedPath();
+        const inside = path.slice(0, path.indexOf(wrap));
+        const interactive = inside.some((n) => n instanceof Element && n.matches("a, button, select, input, textarea, .todos"));
+        if (!wrap.classList.contains("editing") && !interactive) wrap.open();
       });
       wrap.addEventListener("keydown", (e) => {
         if (e.target === wrap && (e.key === "Enter" || e.key === " ")) {
@@ -980,8 +1009,10 @@ async function viewProject(id) {
 
   /**
    * A list of items where each row is edited in place.
-   * opts: key (field of p), cls, empty, add, blank(), view(item),
-   *       editor(draft) -> { fields, read() }, isEmpty(value), validate(value) -> error | null
+   * opts: key (field of p), noun (for button labels), cls, empty, add, blank(), view(item),
+   *       editor(draft) -> { fields, read() }, isEmpty(value), validate(value) -> error | null,
+   *       groups (optional): { of(item) -> key, label(key), order: [key] } shows items
+   *       grouped under headings (display only; the stored order is kept)
    */
   function editableList(opts) {
     const ul = h("ul", { class: `item-list ${opts.cls}` });
@@ -1006,9 +1037,23 @@ async function viewProject(id) {
                       "button",
                       {
                         type: "button",
+                        class: "icon-button edit",
+                        title: `Edit ${opts.noun}`,
+                        "aria-label": `Edit ${opts.noun}`,
+                        onmousedown: (e) => e.preventDefault(),
+                        onclick: () => li.open(),
+                      },
+                      "✎",
+                    ),
+                readOnly
+                  ? null
+                  : h(
+                      "button",
+                      {
+                        type: "button",
                         class: "icon-button remove",
-                        title: "Remove",
-                        "aria-label": "Remove",
+                        title: `Remove ${opts.noun}`,
+                        "aria-label": `Remove ${opts.noun}`,
                         onmousedown: (e) => e.preventDefault(),
                         onclick: () => {
                           p[opts.key] = p[opts.key].filter((x) => x !== current);
@@ -1057,7 +1102,24 @@ async function viewProject(id) {
       return li;
     }
 
-    for (const item of p[opts.key]) ul.append(row(item));
+    if (opts.groups) {
+      const { of, label, order } = opts.groups;
+      const rank = (item) => {
+        const i = order.indexOf(of(item));
+        return i < 0 ? order.length : i;
+      };
+      const sorted = p[opts.key].map((item, i) => [item, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]);
+      let last;
+      for (const [item] of sorted) {
+        if (of(item) !== last) {
+          last = of(item);
+          ul.append(h("li", { class: "list-group" }, label(last)));
+        }
+        ul.append(row(item));
+      }
+    } else {
+      for (const item of p[opts.key]) ul.append(row(item));
+    }
     refreshEmpty();
     const addButton = readOnly
       ? null
@@ -1083,13 +1145,22 @@ async function viewProject(id) {
   function linksField() {
     return editableList({
       key: "links",
+      noun: "link",
       cls: "links",
       empty: "No links yet.",
       add: "+ Add link",
-      blank: () => ({ title: "", url: "", kind: "" }),
+      blank: () => ({ title: "", url: "", kind: "", description: "", todos: [] }),
+      groups: { of: (l) => l.kind || "other", label: (k) => LINK_KIND_LABELS[k] || k, order: LINK_KINDS },
       view: (l) => [
         h("span", { class: "item-icon", title: l.kind || "link" }, KIND_ICONS[l.kind] || "🔗"),
-        h("span", { class: "item-main" }, externalLink(l.url, l.title || hostOf(l.url), "item-title"), h("span", { class: "item-sub" }, hostOf(l.url))),
+        h(
+          "span",
+          { class: "item-main" },
+          externalLink(l.url, l.title || hostOf(l.url), "item-title"),
+          h("span", { class: "item-sub" }, hostOf(l.url)),
+          l.description ? h("div", { class: "link-description" }, renderMarkdown(l.description)) : null,
+        ),
+        todoList(l),
       ],
       editor: (d) => {
         const url = h("input", { type: "url", value: d.url, placeholder: "https://…" });
@@ -1100,9 +1171,21 @@ async function viewProject(id) {
           h("option", { value: "" }, "auto-detect"),
           LINK_KINDS.map((k) => h("option", { value: k, selected: d.kind === k }, `${KIND_ICONS[k]} ${k}`)),
         );
+        const description = autosize(h("textarea", { rows: 5, class: "link-description-input", placeholder: `Optional, Markdown. ${hintKeys}+Enter saves.` }));
+        description.value = d.description || "";
         return {
-          fields: [field("URL", url), h("div", { class: "field-row" }, field("Title", title), field("Kind", kind))],
-          read: () => ({ url: url.value.trim(), title: title.value.trim(), kind: kind.value }),
+          fields: [
+            field("URL", url),
+            h("div", { class: "field-row" }, field("Title", title), field("Kind", kind)),
+            field("Description", description),
+          ],
+          read: () => ({
+            url: url.value.trim(),
+            title: title.value.trim(),
+            kind: kind.value,
+            description: description.value.trim(),
+            todos: d.todos || [],
+          }),
         };
       },
       isEmpty: (v) => !v.url && !v.title,
@@ -1110,9 +1193,165 @@ async function viewProject(id) {
     });
   }
 
+  /**
+   * The todos of a link, ordered by creation date. Each todo is shown as a
+   * row (checkbox, text, dates); clicking the row turns it into a small form.
+   * Mutates `link.todos` (the link object is the one stored in `p.links`) and saves.
+   */
+  function todoList(link) {
+    const wrap = h("div", { class: "todos" });
+    // Todos handle their own clicks; they must not open the link's form.
+    wrap.addEventListener("click", (e) => e.stopPropagation());
+    let editing = null; // a todo, "new", or null
+
+    const change = (todos) => {
+      link.todos = sortTodos(todos);
+      save();
+    };
+
+    function startEditing(what) {
+      if (readOnly || editing) return;
+      editing = what;
+      openEditors++;
+      render();
+      requestAnimationFrame(() => {
+        const inp = wrap.querySelector(".todo-editor input[type=text]");
+        if (!inp) return;
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      });
+    }
+
+    function editor(t) {
+      const created = t ? t.created : todayIso();
+      const text = h("input", { type: "text", value: t ? t.text : "", placeholder: "What needs to be done?" });
+      const due = h("input", { type: "date", value: t ? t.due : "" });
+      let closed = false;
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        editing = null;
+        openEditors--;
+        render();
+        settle();
+      };
+      const box = editorBox(
+        [
+          field("Todo", text),
+          h(
+            "div",
+            { class: "field-row" },
+            field("Due", due),
+            h("div", { class: "field static" }, h("span", {}, "Created"), h("span", { class: "static-value" }, formatDate(created))),
+            t && t.done ? h("div", { class: "field static" }, h("span", {}, "Done"), h("span", { class: "static-value" }, formatDate(t.completed))) : null,
+          ),
+        ],
+        {
+          enterCommits: true,
+          hint: t ? "Enter to save · Esc to cancel · clear the text to delete" : "Enter to add · Esc to cancel",
+          commit: () => {
+            const v = text.value.replace(/\s+/g, " ").trim();
+            if (!t) {
+              if (v) change([...link.todos, { text: v, done: false, due: due.value, created, completed: "" }]);
+            } else if (!v) {
+              change(link.todos.filter((x) => x !== t));
+            } else if (v !== t.text || due.value !== t.due) {
+              change(link.todos.map((x) => (x === t ? { ...x, text: v, due: due.value } : x)));
+            }
+            close();
+          },
+          cancel: close,
+        },
+      );
+      return h("li", { class: "todo-editor" }, box);
+    }
+
+    function row(t) {
+      if (editing === t) return editor(t);
+      const tone = t.due && !t.done ? dateTone(t.due) : "";
+      const li = h(
+        "li",
+        {
+          class: `todo ${t.done ? "done" : ""} ${readOnly ? "" : "clickable"}`,
+          tabindex: readOnly ? null : 0,
+          title: readOnly ? null : "Click to edit this todo",
+          onclick: (e) => {
+            if (!e.target.closest("input, button, a")) startEditing(t);
+          },
+          onkeydown: (e) => {
+            if (e.target === li && e.key === "Enter") {
+              e.preventDefault();
+              startEditing(t);
+            }
+          },
+        },
+        h("input", {
+          type: "checkbox",
+          checked: t.done,
+          disabled: readOnly,
+          "aria-label": t.done ? "Mark as open" : "Mark as done",
+          onchange: (e) => {
+            const done = e.target.checked;
+            change(link.todos.map((x) => (x === t ? { ...x, done, completed: done ? todayIso() : "" } : x)));
+            render();
+          },
+        }),
+        h("span", { class: "todo-text" }, inline(t.text)),
+        h(
+          "span",
+          { class: "todo-meta" },
+          t.due ? h("span", { class: `todo-due ${tone}`, title: `Due ${formatDate(t.due)}` }, `due ${t.done ? formatDate(t.due) : relativeDate(t.due)}`) : null,
+          t.done && t.completed
+            ? h("span", { class: "todo-date", title: `Done ${formatDate(t.completed)}` }, `done ${formatDate(t.completed)}`)
+            : t.created
+              ? h("span", { class: "todo-date", title: `Created ${formatDate(t.created)}` }, formatDate(t.created))
+              : null,
+        ),
+        readOnly
+          ? null
+          : h(
+              "button",
+              { type: "button", class: "icon-button edit", title: "Edit todo", "aria-label": "Edit todo", onclick: () => startEditing(t) },
+              "✎",
+            ),
+        readOnly
+          ? null
+          : h(
+              "button",
+              {
+                type: "button",
+                class: "icon-button remove",
+                title: "Remove todo",
+                "aria-label": "Remove todo",
+                onclick: () => {
+                  change(link.todos.filter((x) => x !== t));
+                  render();
+                },
+              },
+              "✕",
+            ),
+      );
+      return li;
+    }
+
+    function render() {
+      const items = sortTodos(link.todos).map(row);
+      if (editing === "new") items.push(editor(null));
+      const nodes = items.length ? [h("ul", { class: "todo-list" }, items)] : [];
+      if (!readOnly && editing !== "new") {
+        nodes.push(h("button", { type: "button", class: "link-button add-todo", onclick: () => startEditing("new") }, "+ todo"));
+      }
+      wrap.replaceChildren(...nodes);
+    }
+
+    render();
+    return wrap;
+  }
+
   function peopleField() {
     return editableList({
       key: "people",
+      noun: "person",
       cls: "people",
       empty: "No people yet.",
       add: "+ Add person",
@@ -1150,6 +1389,7 @@ async function viewProject(id) {
   function datesField() {
     return editableList({
       key: "dates",
+      noun: "date",
       cls: "dates",
       empty: "No dates yet.",
       add: "+ Add date",
