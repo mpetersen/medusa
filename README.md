@@ -631,7 +631,8 @@ MEDUSA_HOME=/tmp/medusa-dev cargo run -- serve   # use a separate config/home
   header, and state-changing requests must be same-origin JSON requests (DNS
   rebinding and CSRF protection for the unauthenticated local API).
 - Releases are built by GitHub Actions when a `v*` tag matching the version in
-  `Cargo.toml` is pushed. `install.sh` honours `MEDUSA_VERSION` (install a
+  `Cargo.toml` is pushed. `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps
+  the version, runs the CI checks, commits, tags and pushes. `install.sh` honours `MEDUSA_VERSION` (install a
   specific tag), `MEDUSA_HOME`, and `MEDUSA_DOWNLOAD_URL` (alternative download
   location, e.g. for testing).
 
