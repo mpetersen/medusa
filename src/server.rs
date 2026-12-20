@@ -100,6 +100,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/project/archive", post(archive_project))
         .route("/api/project/unarchive", post(unarchive_project))
         .route("/api/groups", post(create_group))
+        .route("/api/groups/rename", post(rename_group))
+        .route("/api/groups/delete", post(delete_group))
         .route("/api/settings", get(get_settings).put(put_settings))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -277,6 +279,27 @@ struct GroupInput {
 async fn create_group(State(state): State<Shared>, Json(input): Json<GroupInput>) -> ApiResult<serde_json::Value> {
     let _guard = state.write_lock.lock().await;
     store(&state).await?.create_group(&input.path)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RenameGroupInput {
+    from: String,
+    to: String,
+}
+
+async fn rename_group(
+    State(state): State<Shared>,
+    Json(input): Json<RenameGroupInput>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.write_lock.lock().await;
+    store(&state).await?.rename_group(&input.from, &input.to)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_group(State(state): State<Shared>, Json(input): Json<GroupInput>) -> ApiResult<serde_json::Value> {
+    let _guard = state.write_lock.lock().await;
+    store(&state).await?.delete_group(&input.path)?;
     Ok(Json(json!({ "ok": true })))
 }
 

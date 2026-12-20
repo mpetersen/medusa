@@ -437,7 +437,18 @@ async function viewProjects() {
             return h("li", { class: `depth-${Math.min(depth, 6)}` }, groupButton(g, g.split("/").pop(), count(g)));
           }),
         ),
-        h("button", { class: "link-button", type: "button", onclick: newGroup }, "+ New group"),
+        h(
+          "div",
+          { class: "group-actions" },
+          h("button", { class: "link-button", type: "button", onclick: newGroup }, "+ New group"),
+          f.group
+            ? h("button", { class: "link-button", type: "button", title: `Rename ${f.group}`, onclick: () => renameGroup(f.group) }, "Rename")
+            : null,
+          // Only empty groups can be deleted (the server also refuses folders with other files).
+          f.group && !count(f.group)
+            ? h("button", { class: "link-button danger", type: "button", title: `Delete ${f.group}`, onclick: () => deleteGroup(f.group) }, "Delete")
+            : null,
+        ),
         // replaceChildren (unlike h) would render null as the text "null".
         ...(tagCounts.size
           ? [
@@ -577,6 +588,32 @@ async function newGroup() {
   try {
     await api("POST", "/api/groups", { path });
     toast(`Group ${path} created`);
+    route();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function renameGroup(from) {
+  const input = prompt(`Rename group ${from} (use / for nesting; projects and subgroups move along):`, from);
+  const to = input?.trim().replace(/^\/+|\/+$/g, "");
+  if (!to || to === from) return;
+  try {
+    await api("POST", "/api/groups/rename", { from, to });
+    state.filter.group = to;
+    toast(`Group ${from} renamed to ${to}`);
+    route();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function deleteGroup(path) {
+  if (!confirm(`Delete the empty group ${path}?`)) return;
+  try {
+    await api("POST", "/api/groups/delete", { path });
+    state.filter.group = "";
+    toast(`Group ${path} deleted`);
     route();
   } catch (e) {
     toast(e.message, "error");

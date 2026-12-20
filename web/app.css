@@ -136,6 +136,9 @@ select { cursor: pointer; }
   padding: 0.35rem 0.5rem; border-radius: var(--radius-sm);
 }
 .link-button:hover { background: var(--accent-soft); }
+.link-button.danger { color: var(--error-text); }
+.link-button.danger:hover { background: var(--error); }
+.group-actions { display: flex; flex-wrap: wrap; gap: 0.15rem; }
 .icon-button {
   background: none; border: 0; cursor: pointer; color: var(--faint); font-size: 0.8rem;
   width: 1.8rem; height: 1.8rem; border-radius: 999px; flex: none;

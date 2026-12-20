@@ -337,6 +337,8 @@ impl Store {
             let name = id.rsplit('/').next().unwrap_or(&id).to_string();
             let new_id = join_rel(&input.group, &name);
             self.move_dir(&id, &new_id)?;
+            // Don't leave the old group behind when the project was its last content.
+            self.prune_empty_groups(&current.group, &input.group);
             id = new_id;
         }
         write_atomic(&self.dir_of(&id).join(PROJECT_FILE), doc.render()?.as_bytes())?;
@@ -378,6 +380,82 @@ impl Store {
         self.ensure_not_in_project(group)?;
         let path = self.dir_of(group);
         std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))
+    }
+
+    /// Renames (moves) an active group, including all its projects and
+    /// subgroups. Archived projects of the group follow, so unarchiving
+    /// restores them into the renamed group.
+    pub fn rename_group(&self, from: &str, to: &str) -> Result<()> {
+        let from = from.trim().trim_matches('/');
+        let to = to.trim().trim_matches('/');
+        self.check_active_group(from)?;
+        validate_rel(to, "group")?;
+        if from == to {
+            return Ok(());
+        }
+        if self.is_archived_id(to) {
+            return Err(invalid("groups cannot be moved into the archive folder"));
+        }
+        if to.starts_with(&format!("{from}/")) {
+            return Err(invalid(format!("{from} cannot be moved into itself")));
+        }
+        if self.dir_of(to).exists() {
+            return Err(StoreError::Conflict(format!("{to} already exists")).into());
+        }
+        self.ensure_not_in_project(to)?;
+        let archived_from = join_rel(&self.archive_folder, from);
+        let archived_to = join_rel(&self.archive_folder, to);
+        let move_archive = self.dir_of(&archived_from).is_dir();
+        if move_archive && self.dir_of(&archived_to).exists() {
+            return Err(StoreError::Conflict(format!("{archived_to} already exists")).into());
+        }
+        self.move_dir(from, to)?;
+        if move_archive {
+            self.move_dir(&archived_from, &archived_to)?;
+            self.prune_empty_groups(&archived_from, &archived_to);
+        }
+        Ok(())
+    }
+
+    /// Deletes an active group that contains no files (only empty subgroups).
+    pub fn delete_group(&self, group: &str) -> Result<()> {
+        let group = group.trim().trim_matches('/');
+        self.check_active_group(group)?;
+        let dir = self.dir_of(group);
+        if !is_empty_tree(&dir)? {
+            return Err(StoreError::Conflict(format!("group {group} is not empty")).into());
+        }
+        std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))
+    }
+
+    /// Fails unless `group` is an existing, active group folder.
+    fn check_active_group(&self, group: &str) -> Result<()> {
+        validate_rel(group, "group")?;
+        if self.is_archived_id(group) {
+            return Err(invalid("the archive folder is not a group"));
+        }
+        self.ensure_not_in_project(group)?;
+        if !self.dir_of(group).is_dir() {
+            return Err(StoreError::NotFound(format!("group {group} not found")).into());
+        }
+        Ok(())
+    }
+
+    /// Removes `group` and its ancestors as long as they are empty (no
+    /// subgroups either), stopping at the root and at ancestors of `keep`.
+    /// Best effort: errors are ignored.
+    fn prune_empty_groups(&self, group: &str, keep: &str) {
+        let mut group = group.to_string();
+        while !group.is_empty() && group != self.archive_folder {
+            if keep == group || keep.starts_with(&format!("{group}/")) {
+                break;
+            }
+            let dir = self.dir_of(&group);
+            if !matches!(is_empty_dir(&dir), Ok(true)) || std::fs::remove_dir_all(&dir).is_err() {
+                break;
+            }
+            group = group.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+        }
     }
 
     /// Fails if `group` or any of its ancestors is a project folder.
@@ -517,6 +595,40 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
         })
         .collect();
     doc.description = input.description.clone();
+}
+
+/// True if `dir` has no entries (macOS `.DS_Store` files don't count).
+fn is_empty_dir(dir: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !(entry.file_type()?.is_file() && entry.file_name() == ".DS_Store") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// True if `dir` contains nothing but (recursively) empty directories.
+/// macOS `.DS_Store` files don't count as content.
+fn is_empty_tree(dir: &Path) -> Result<bool> {
+    fn walk(dir: &Path, depth: usize) -> Result<bool> {
+        if depth > MAX_DEPTH {
+            return Ok(false);
+        }
+        for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if !walk(&entry.path(), depth + 1)? {
+                    return Ok(false);
+                }
+            } else if !(file_type.is_file() && entry.file_name() == ".DS_Store") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    walk(dir, 0)
 }
 
 fn join_rel(base: &str, name: &str) -> String {
@@ -722,6 +834,72 @@ mod tests {
         assert!(s.create_group("Parent/Sub").is_err());
         s.create_group("A/B").unwrap();
         assert!(dir.path().join("A/B").is_dir());
+    }
+
+    #[test]
+    fn moving_last_project_removes_old_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let p = s.create(input("X", "Old/Sub")).unwrap();
+        s.create_group("Old/Keep").unwrap();
+        s.update(&p.id, input("X", "New")).unwrap();
+        assert!(!dir.path().join("Old/Sub").exists());
+        // Parents with other content stay.
+        assert!(dir.path().join("Old/Keep").is_dir());
+
+        let p = s.create(input("Y", "A")).unwrap();
+        s.update(&p.id, input("Y", "A/B")).unwrap();
+        assert!(dir.path().join("A/B/Y").is_dir());
+        s.update("A/B/Y", input("Y", "")).unwrap();
+        assert!(!dir.path().join("A").exists());
+        assert_eq!(s.scan().unwrap().groups, vec!["New", "Old", "Old/Keep"]);
+    }
+
+    #[test]
+    fn rename_group_moves_projects_and_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.create(input("X", "Old/Sub")).unwrap();
+        let y = s.create(input("Y", "Old")).unwrap();
+        s.archive(&y.id).unwrap();
+        s.create(input("Z", "Other")).unwrap();
+
+        assert!(s.rename_group("Old", "Old/Inner").is_err());
+        assert!(s.rename_group("Old", "Other").is_err());
+        assert!(s.rename_group("Old", "Other/Z/In").is_err());
+        assert!(s.rename_group("Old", "_Archive/Old").is_err());
+        assert!(s.rename_group("Missing", "Else").is_err());
+        assert!(s.rename_group("Other/Z", "Else").is_err());
+
+        s.rename_group("Old", "Team/New").unwrap();
+        let scan = s.scan().unwrap();
+        let ids: Vec<_> = scan.projects.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["_Archive/Team/New/Y", "Other/Z", "Team/New/Sub/X"]);
+        assert_eq!(scan.groups, vec!["Other", "Team", "Team/New", "Team/New/Sub"]);
+        assert!(!dir.path().join("_Archive/Old").exists());
+        assert_eq!(s.unarchive("_Archive/Team/New/Y").unwrap().id, "Team/New/Y");
+    }
+
+    #[test]
+    fn delete_group_only_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.create_group("Empty/Child").unwrap();
+        std::fs::write(dir.path().join("Empty/.DS_Store"), "").unwrap();
+        s.create(input("X", "Full")).unwrap();
+        write(dir.path(), "Notes/readme.md", "# notes");
+
+        assert!(matches!(
+            s.delete_group("Full").unwrap_err().downcast_ref::<StoreError>(),
+            Some(StoreError::Conflict(_))
+        ));
+        assert!(s.delete_group("Notes").is_err());
+        assert!(s.delete_group("Full/X").is_err());
+        assert!(s.delete_group("Missing").is_err());
+        assert!(s.delete_group("../x").is_err());
+        s.delete_group("Empty").unwrap();
+        assert!(!dir.path().join("Empty").exists());
+        assert!(dir.path().join("Full/X/project.md").is_file());
     }
 
     #[test]
