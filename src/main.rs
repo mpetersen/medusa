@@ -1,7 +1,9 @@
 mod config;
+mod jira;
 mod links;
 mod markdown;
 mod paths;
+mod people;
 mod project;
 mod server;
 mod service;

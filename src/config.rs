@@ -17,6 +17,36 @@ pub struct Config {
     pub storage: StorageConfig,
     pub roles: RolesConfig,
     pub dates: DatesConfig,
+    pub jira: JiraConfig,
+}
+
+/// JIRA integration. The token itself is a secret: it is read from the
+/// environment variable named in `token_env` if set, else from
+/// `~/.medusa/secrets/jira_token`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JiraConfig {
+    /// e.g. `https://acme.atlassian.net` or `https://jira.example.com/jira`.
+    /// The token is only ever sent to this server.
+    pub base_url: String,
+    /// Account email for Jira Cloud (API token, basic auth). Empty for Jira
+    /// Server/Data Center (personal access token, bearer auth).
+    pub email: String,
+    /// Optional environment variable holding the token.
+    pub token_env: String,
+    /// How often linked issues are refreshed.
+    pub refresh_minutes: u32,
+}
+
+impl Default for JiraConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            email: String::new(),
+            token_env: String::new(),
+            refresh_minutes: 60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +89,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             roles: RolesConfig::default(),
             dates: DatesConfig::default(),
+            jira: JiraConfig::default(),
         }
     }
 }
@@ -134,6 +165,13 @@ impl Config {
         }
         if self.roles.available.iter().any(|r| r.trim().is_empty()) {
             bail!("roles must not be empty");
+        }
+        let jira = self.jira.base_url.trim();
+        if !jira.is_empty() && !(jira.starts_with("https://") || jira.starts_with("http://")) {
+            bail!("the JIRA URL must start with https://");
+        }
+        if self.jira.refresh_minutes < 5 {
+            bail!("JIRA refresh interval must be at least 5 minutes");
         }
         Ok(())
     }

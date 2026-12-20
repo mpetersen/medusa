@@ -195,6 +195,16 @@ function daysUntil(iso) {
   return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(t.getFullYear(), t.getMonth(), t.getDate())) / 86400000);
 }
 
+/** "just now", "5 min ago", "3 h ago", "2 days ago" for unix seconds. */
+function relativeTime(secs) {
+  const s = Math.max(0, Date.now() / 1000 - secs);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  const d = Math.round(s / 86400);
+  return `${d} day${d === 1 ? "" : "s"} ago`;
+}
+
 /** Today in local time as `YYYY-MM-DD`. */
 function todayIso() {
   const t = new Date();
@@ -794,6 +804,10 @@ async function viewProject(id) {
       if (!readOnly) wrap.tabIndex = 0;
       wrap.replaceChildren(...[renderView()].flat(Infinity).filter((n) => n !== null && n !== undefined));
     };
+    /** Re-renders the view (e.g. after data that is not edited here changed). */
+    wrap.show = () => {
+      if (!wrap.classList.contains("editing")) show();
+    };
     wrap.open = () => {
       if (readOnly || wrap.classList.contains("editing")) return;
       openEditors++;
@@ -1051,6 +1065,9 @@ async function viewProject(id) {
    * A list of items where each row is edited in place.
    * opts: key (field of p), noun (for button labels), cls, empty, add, blank(), view(item),
    *       editor(draft) -> { fields, read() }, isEmpty(value), validate(value) -> error | null,
+   *       actions(item, row) (optional): extra buttons shown before edit/remove;
+   *       `row()` returns the row element (not available while the view is first
+   *       rendered, so only call it from event handlers),
    *       groups (optional): { of(item) -> key, label(key), order: [key] } shows items
    *       grouped under headings (display only; the stored order is kept)
    */
@@ -1071,6 +1088,7 @@ async function viewProject(id) {
           current
             ? [
                 opts.view(current),
+                opts.actions ? opts.actions(current, () => li) : null,
                 readOnly
                   ? null
                   : h(
@@ -1185,12 +1203,65 @@ async function viewProject(id) {
   /** Title line of a link; JIRA links lead with their issue key. */
   function linkTitleRow(l) {
     const key = l.kind === "jira" ? jiraKey(l.url) : "";
+    const title = l.title || l.jira?.summary || "";
     return h(
       "span",
       { class: "item-title-row" },
       key ? externalLink(l.url, key, "jira-key") : null,
-      l.title || !key ? externalLink(l.url, l.title || hostOf(l.url), "item-title") : null,
+      title || !key ? externalLink(l.url, title || hostOf(l.url), "item-title") : null,
     );
+  }
+
+  /** The line below a link's title: the JIRA summary if the link has its own title, else the host. */
+  function linkSubline(l) {
+    const summary = l.jira?.summary;
+    if (l.title && summary && summary !== l.title) return h("span", { class: "item-sub", title: summary }, summary);
+    return h("span", { class: "item-sub" }, hostOf(l.url));
+  }
+
+  /** Status, assignee and more of a JIRA link (cached data from the server). */
+  function jiraInfo(l) {
+    const j = l.jira;
+    if (!j) return null;
+    const parts = [];
+    if (j.status) parts.push(h("span", { class: `jira-status cat-${j.status_category || "new"}` }, j.status));
+    if (j.summary || j.status) {
+      const who = j.assignee?.name || j.assignee?.email;
+      parts.push(
+        h(
+          "span",
+          { class: `jira-assignee ${who ? "" : "unassigned"}`, title: who ? `Assignee: ${who}${j.assignee.email ? ` <${j.assignee.email}>` : ""}` : "Unassigned" },
+          who ? h("span", { class: "avatar mini", "aria-hidden": "true" }, initials(who)) : null,
+          who || "Unassigned",
+        ),
+      );
+    }
+    const meta = [j.issue_type, j.priority].filter(Boolean).join(" · ");
+    if (meta) parts.push(h("span", { class: "jira-meta" }, meta));
+    if (j.due) parts.push(h("span", { class: `todo-due ${dateTone(j.due)}`, title: `Due ${formatDate(j.due)}` }, `due ${relativeDate(j.due)}`));
+    return h(
+      "div",
+      { class: "jira-info" },
+      parts,
+      j.error ? h("span", { class: "jira-error", title: j.error }, `⚠ ${j.error}`) : null,
+      j.fetched_at ? h("span", { class: "jira-fetched", title: new Date(j.fetched_at * 1000).toLocaleString() }, `updated ${relativeTime(j.fetched_at)}`) : null,
+    );
+  }
+
+  const isOnJira = (l) => l.kind === "jira" && jiraKey(l.url) && st.jira?.base_url && hostOf(l.url).toLowerCase() === hostOf(st.jira.base_url).toLowerCase();
+
+  /** Fetches a JIRA link's issue now and shows the result in its row. */
+  async function refreshJira(l, li, button) {
+    button?.classList.add("spinning");
+    try {
+      l.jira = await api("POST", "/api/jira/refresh", { url: l.url });
+      if (l.jira.error) toast(`JIRA: ${l.jira.error}`, "error");
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      button?.classList.remove("spinning");
+      li?.show();
+    }
   }
 
   function linksField() {
@@ -1208,11 +1279,27 @@ async function viewProject(id) {
           "span",
           { class: "item-main" },
           linkTitleRow(l),
-          h("span", { class: "item-sub" }, hostOf(l.url)),
+          linkSubline(l),
+          l.kind === "jira" ? jiraInfo(l) : null,
           l.description ? h("div", { class: "link-description" }, renderMarkdown(l.description)) : null,
         ),
         todoList(l),
       ],
+      actions: (l, row) =>
+        l.kind === "jira" && jiraKey(l.url)
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "icon-button edit refresh",
+                title: "Refresh from JIRA",
+                "aria-label": "Refresh from JIRA",
+                onmousedown: (e) => e.preventDefault(),
+                onclick: (e) => refreshJira(l, row(), e.currentTarget),
+              },
+              "↻",
+            )
+          : null,
       editor: (d) => {
         const url = h("input", { type: "url", value: d.url, placeholder: "https://…" });
         const title = h("input", { type: "text", value: d.title, placeholder: "Optional" });
@@ -1236,6 +1323,7 @@ async function viewProject(id) {
             kind: kind.value,
             description: description.value.trim(),
             todos: d.todos || [],
+            jira: url.value.trim() === d.url ? d.jira : undefined,
           }),
         };
       },
@@ -1416,6 +1504,91 @@ async function viewProject(id) {
     return list;
   }
 
+  // The people directory (~/.medusa/people.json), loaded once per page.
+  let directory = null;
+  const loadDirectory = () => (directory ||= api("GET", "/api/people").catch(() => []));
+
+  /**
+   * Suggestions from the people directory while typing a name or email.
+   * ↑/↓ choose, Enter or a click takes a suggestion (fills name and email),
+   * Esc closes the list. Returns the list element (placed below the name).
+   */
+  function peopleSuggestions(name, email, next) {
+    const list = h("ul", { class: "suggestions hidden", role: "listbox" });
+    let matches = [];
+    let active = -1;
+
+    const close = () => {
+      matches = [];
+      active = -1;
+      list.classList.add("hidden");
+      list.replaceChildren();
+    };
+    const take = (person) => {
+      name.value = person.name;
+      email.value = person.email;
+      close();
+      next.focus();
+    };
+    const show = () => {
+      list.replaceChildren(
+        ...matches.map((m, i) =>
+          h(
+            "li",
+            {
+              class: i === active ? "active" : "",
+              role: "option",
+              onmousedown: (e) => e.preventDefault(), // keep the focus in the editor
+              onclick: () => take(m),
+            },
+            h("span", { class: "avatar mini", "aria-hidden": "true" }, initials(m.name || m.email)),
+            h("span", { class: "suggestion-name" }, m.name || m.email),
+            m.name && m.email ? h("span", { class: "suggestion-email" }, m.email) : null,
+            (m.sources || []).includes("jira") ? h("span", { class: "suggestion-source" }, "JIRA") : null,
+          ),
+        ),
+      );
+      list.classList.toggle("hidden", !matches.length);
+    };
+    const update = async (input) => {
+      const q = input.value.trim().toLowerCase();
+      const people = await loadDirectory();
+      if (input.value.trim().toLowerCase() !== q) return; // typed on meanwhile
+      const words = q.split(/\s+/).filter(Boolean);
+      matches = words.length
+        ? people
+            .filter((m) => {
+              const hay = `${m.name} ${m.email}`.toLowerCase();
+              return words.every((w) => hay.includes(w)) && !(m.name === name.value.trim() && m.email === email.value.trim());
+            })
+            .slice(0, 6)
+        : [];
+      active = matches.length ? 0 : -1;
+      show();
+    };
+    for (const input of [name, email]) {
+      input.addEventListener("input", () => update(input));
+      input.addEventListener("keydown", (e) => {
+        if (!matches.length) return;
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          active = (active + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length;
+          show();
+        } else if (e.key === "Enter" && active >= 0) {
+          e.preventDefault();
+          e.stopPropagation(); // do not save the editor yet
+          take(matches[active]);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation(); // close the list, not the editor
+          close();
+        }
+      });
+      input.addEventListener("blur", () => setTimeout(close, 150));
+    }
+    return list;
+  }
+
   function peopleField() {
     return editableList({
       key: "people",
@@ -1435,8 +1608,8 @@ async function viewProject(id) {
         x.role ? h("span", { class: "badge role" }, x.role) : null,
       ],
       editor: (d) => {
-        const name = h("input", { type: "text", value: d.name, placeholder: "Name" });
-        const email = h("input", { type: "email", value: d.email, placeholder: "name@example.com" });
+        const name = h("input", { type: "text", value: d.name, placeholder: "Start typing a name or email", autocomplete: "off" });
+        const email = h("input", { type: "email", value: d.email, placeholder: "name@example.com", autocomplete: "off" });
         const roleOptions = [...new Set([...st.roles, ...(d.role ? [d.role] : [])])];
         const role = h(
           "select",
@@ -1444,8 +1617,9 @@ async function viewProject(id) {
           h("option", { value: "" }, "—"),
           roleOptions.map((r) => h("option", { value: r, selected: d.role === r }, r)),
         );
+        const suggestions = peopleSuggestions(name, email, role);
         return {
-          fields: [field("Name", name), h("div", { class: "field-row" }, field("Email", email), field("Role", role))],
+          fields: [field("Name", name), suggestions, h("div", { class: "field-row" }, field("Email", email), field("Role", role))],
           read: () => ({ name: name.value.trim(), email: email.value.trim(), role: role.value }),
         };
       },
@@ -1560,6 +1734,28 @@ async function viewProject(id) {
         h("p", { class: "muted path" }, `${root}/${p.id}/project.md`),
       ),
     );
+    fetchUnfetchedJira();
+  }
+
+  // JIRA links that were never fetched (e.g. just added) are fetched right
+  // away, once per page; everything else is refreshed in the background by
+  // the server.
+  const jiraAttempted = new Set();
+  function fetchUnfetchedJira() {
+    if (!st.jira?.ready || readOnly) return;
+    const todo = p.links.filter((l) => isOnJira(l) && !l.jira && !jiraAttempted.has(l.url));
+    if (!todo.length) return;
+    todo.forEach((l) => jiraAttempted.add(l.url));
+    Promise.all(
+      todo.map((l) =>
+        api("POST", "/api/jira/refresh", { url: l.url })
+          .then((j) => (l.jira = j))
+          .catch(() => {}),
+      ),
+    ).then(() => {
+      const samePage = location.hash === projectHref(currentId);
+      if (samePage && todo.some((l) => p.links.includes(l)) && !openEditors && !inflight && !pending) render();
+    });
   }
 
   render();
@@ -1583,8 +1779,77 @@ async function viewSettings() {
   dateLabels.value = (config.dates?.labels || []).join("\n");
   const port = h("input", { type: "number", min: 1024, max: 65535, value: config.port });
   const autostart = h("input", { type: "checkbox", checked: config.autostart, disabled: !st.autostart_supported });
+  const jiraUrl = h("input", { type: "url", value: config.jira.base_url, placeholder: "https://acme.atlassian.net" });
+  const jiraEmail = h("input", { type: "email", value: config.jira.email, placeholder: "you@example.com (Jira Cloud only)" });
+  const jiraToken = h("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: st.jira.token_set ? "•••••••• stored — type to replace" : "API token or personal access token",
+  });
+  const jiraTokenEnv = h("input", { type: "text", value: config.jira.token_env, placeholder: "Optional, e.g. MEDUSA_JIRA_TOKEN" });
+  const jiraMinutes = h("input", { type: "number", min: 5, value: config.jira.refresh_minutes });
 
   const lines = (el) => el.value.split("\n").map((s) => s.trim()).filter(Boolean);
+
+  /** Saves the form; returns false on errors (already reported). */
+  async function saveSettings({ quiet = false } = {}) {
+    const next = structuredClone(config);
+    next.storage.root = root.value;
+    next.storage.ignore = lines(ignore);
+    next.storage.archive_folder = archive.value;
+    next.roles.available = lines(roles);
+    next.dates = { ...(next.dates || {}), labels: lines(dateLabels) };
+    next.port = Number(port.value);
+    next.autostart = autostart.checked;
+    next.jira = {
+      ...next.jira,
+      base_url: jiraUrl.value.trim().replace(/\/+$/, ""),
+      email: jiraEmail.value.trim(),
+      token_env: jiraTokenEnv.value.trim(),
+      refresh_minutes: Number(jiraMinutes.value) || 60,
+    };
+    try {
+      if (jiraToken.value.trim()) {
+        await api("PUT", "/api/secrets/jira_token", { value: jiraToken.value.trim() });
+        jiraToken.value = "";
+      }
+      const result = await api("PUT", "/api/settings", next);
+      Object.assign(config, result.config);
+      await loadStatus();
+      if (result.new_port) {
+        toast(`Moving to port ${result.new_port}…`);
+        setTimeout(() => (location.href = `http://localhost:${result.new_port}/#/settings`), 1200);
+        return false;
+      }
+      if (!quiet) toast("Settings saved");
+      return true;
+    } catch (err) {
+      toast(err.message, "error");
+      return false;
+    }
+  }
+
+  async function testJira() {
+    if (!(await saveSettings({ quiet: true }))) return;
+    try {
+      const me = await api("POST", "/api/jira/test", {});
+      toast(`Connected to JIRA as ${me.name || me.email || me.id}`);
+    } catch (err) {
+      toast(err.message, "error");
+    }
+    route();
+  }
+
+  async function removeJiraToken() {
+    if (!confirm("Remove the stored JIRA token?")) return;
+    try {
+      await api("PUT", "/api/secrets/jira_token", { value: "" });
+      toast("JIRA token removed");
+      route();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
 
   const form = h(
     "form",
@@ -1592,27 +1857,9 @@ async function viewSettings() {
       class: "form",
       onsubmit: async (e) => {
         e.preventDefault();
-        const next = structuredClone(config);
-        next.storage.root = root.value;
-        next.storage.ignore = lines(ignore);
-        next.storage.archive_folder = archive.value;
-        next.roles.available = lines(roles);
-        next.dates = { ...(next.dates || {}), labels: lines(dateLabels) };
-        next.port = Number(port.value);
-        next.autostart = autostart.checked;
-        try {
-          const result = await api("PUT", "/api/settings", next);
-          if (result.new_port) {
-            toast(`Moving to port ${result.new_port}…`);
-            setTimeout(() => (location.href = `http://localhost:${result.new_port}/#/settings`), 1200);
-            return;
-          }
-          toast("Settings saved");
-          if (!st.configured) location.hash = "#/";
-          else route();
-        } catch (err) {
-          toast(err.message, "error");
-        }
+        if (!(await saveSettings())) return;
+        if (!st.configured) location.hash = "#/";
+        else route();
       },
     },
     h(
@@ -1629,6 +1876,35 @@ async function viewSettings() {
       h("h2", { class: "panel-title" }, "Projects"),
       h("label", {}, "Roles", roles, h("small", {}, "One per line. Offered when adding people to a project.")),
       h("label", {}, "Date labels", dateLabels, h("small", {}, "One per line, e.g. testing, stage, production. Suggested when adding dates; any other label works too.")),
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", { class: "panel-title" }, "JIRA"),
+      h("p", { class: "muted small" }, "Medusa shows status, assignee and more for JIRA links. The token is only sent to this JIRA server."),
+      h("label", {}, "JIRA URL", jiraUrl, h("small", {}, "Links to other hosts are not fetched.")),
+      h(
+        "label",
+        {},
+        "Email",
+        jiraEmail,
+        h("small", {}, "Jira Cloud: your account email (used with an API token). Jira Server/Data Center: leave empty and use a personal access token."),
+      ),
+      h(
+        "label",
+        {},
+        "Token",
+        jiraToken,
+        h(
+          "small",
+          {},
+          st.jira.token_set ? "A token is stored in ~/.medusa/secrets/jira_token. " : "Stored in ~/.medusa/secrets/jira_token (only readable by you). ",
+          st.jira.token_set ? h("button", { type: "button", class: "link-button danger inline", onclick: removeJiraToken }, "Remove token") : null,
+        ),
+      ),
+      h("label", {}, "Token from environment variable", jiraTokenEnv, h("small", {}, "Optional. Used instead of the stored token if set (see ~/.medusa/medusa.env).")),
+      h("label", {}, "Refresh every (minutes)", jiraMinutes),
+      h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testJira }, "Save and test connection")),
     ),
     h(
       "section",

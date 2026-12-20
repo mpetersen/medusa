@@ -90,6 +90,9 @@ pub struct LinkDto {
     pub description: String,
     #[serde(default)]
     pub todos: Vec<TodoDto>,
+    /// Cached JIRA data (output only; filled in by the server).
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub jira: Option<crate::jira::Issue>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -309,6 +312,7 @@ impl Store {
                     url: l.url,
                     description: l.description,
                     todos: l.todos.into_iter().map(todo_dto).collect(),
+                    jira: None,
                 })
                 .collect(),
             todos: doc.todos.into_iter().map(todo_dto).collect(),
@@ -771,7 +775,7 @@ fn matching_todo<'a>(old: &'a [Todo], new: &[TodoDto], todo: &TodoDto) -> Option
 
 /// Today's date (UTC) as `YYYY-MM-DD`. The web UI normally sends local dates;
 /// this is only the fallback.
-fn today() -> String {
+pub fn today() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

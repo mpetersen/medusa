@@ -73,6 +73,21 @@ impl MedusaHome {
         self.root.join("index")
     }
 
+    /// A secret by name, e.g. `jira_token` (file mode 0600).
+    pub fn secret_file(&self, name: &str) -> PathBuf {
+        self.secrets_dir().join(name)
+    }
+
+    /// Derived cache of JIRA issue data (can be deleted at any time).
+    pub fn jira_cache_file(&self) -> PathBuf {
+        self.index_dir().join("jira.json")
+    }
+
+    /// People directory used for autocomplete.
+    pub fn people_file(&self) -> PathBuf {
+        self.root.join("people.json")
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -102,6 +117,36 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Writes a secret with permissions 0600 (atomically); an empty value
+/// removes it.
+pub fn write_secret(path: &Path, value: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if value.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", path.display()))
+            }
+            _ => Ok(()),
+        };
+    }
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = path.with_extension("medusa-tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    file.write_all(value.as_bytes())?;
+    drop(file);
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +158,20 @@ mod tests {
         assert_eq!(expand_tilde("~/vault"), home.join("vault"));
         assert_eq!(expand_tilde("/abs/~/x"), PathBuf::from("/abs/~/x"));
         assert_eq!(expand_tilde("~other"), PathBuf::from("~other"));
+    }
+
+    #[test]
+    fn secrets_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secrets/token");
+        write_secret(&file, "s3cret").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "s3cret");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        write_secret(&file, "").unwrap();
+        assert!(!file.exists());
+        write_secret(&file, "").unwrap();
     }
 
     #[test]

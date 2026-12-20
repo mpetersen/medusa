@@ -11,7 +11,8 @@ with any editor.
 > **Status:** Early development. This README describes the intended design.
 > Implemented so far (roadmap step 1): projects stored as Markdown, groups,
 > tags, links, people with roles, project dates, archiving, the web UI, settings, and
-> install / start / stop / uninstall with auto-launch. Everything else is
+> install / start / stop / uninstall with auto-launch; todos for projects and
+> links; JIRA issue data for links and people autocomplete. Everything else is
 > planned; see the [Roadmap](#roadmap).
 
 ---
@@ -27,6 +28,7 @@ with any editor.
   - [Secrets](#secrets)
   - [Links](#links)
   - [JIRA](#jira)
+  - [People Autocomplete](#people-autocomplete)
   - [Slack](#slack)
   - [Calendar (Outlook)](#calendar-outlook)
   - [AI Agents](#ai-agents)
@@ -89,7 +91,8 @@ The installer:
    ├── config.toml         # configuration (managed through the web UI)
    ├── secrets/            # API tokens (file permissions 0600)
    ├── medusa.env          # optional environment variables (e.g. secrets)
-   ├── index/              # optional derived index files (safe to delete)
+   ├── people.json         # people directory for autocomplete
+   ├── index/              # derived data, e.g. jira.json (safe to delete)
    └── logs/               # log files
    ```
 3. Adds `~/.medusa/bin` to your `PATH` (via a symlink in `~/.local/bin` or a
@@ -375,12 +378,40 @@ moved into the `## Links` section on the next save.
 
 ### JIRA
 
-- For each JIRA link, Medusa fetches the issue **status** and a configurable
-  set of other fields (e.g. assignee, priority, fix version, due date).
-- Fields are shown next to the link in the UI and refreshed periodically.
-- Authentication via API token (Jira Cloud) or personal access token (Jira
-  Server/Data Center).
-- Also a source for **people autocomplete** (JIRA user search).
+Set up in **Settings → JIRA**:
+
+- **JIRA URL**, e.g. `https://acme.atlassian.net`. The token is only ever sent
+  to this server; links to other hosts are not fetched.
+- **Email + API token** for Jira Cloud (basic auth), or **no email + personal
+  access token** for Jira Server/Data Center (bearer auth).
+- The token is stored in `~/.medusa/secrets/jira_token` (mode `0600`), or read
+  from an environment variable (e.g. defined in `~/.medusa/medusa.env`).
+- **Save and test connection** checks the credentials.
+
+For each JIRA link (`…/browse/KEY-123`, `…?selectedIssue=KEY-123`, …), Medusa
+fetches the issue's **summary, status, assignee, reporter, type, priority, and
+due date**:
+
+- Shown with the link: the issue key, the summary (used as the title if the
+  link has none), a status pill, the assignee, type, priority, due date, and
+  when it was last updated. Errors (e.g. no access) are shown at the link; the
+  last good data is kept.
+- Refreshed in the background (interval configurable, default 60 minutes),
+  right away for new links, and on demand with the link's **↻** button.
+- Cached in `~/.medusa/index/jira.json` (derived data); nothing is written to
+  `project.md`.
+- Uses the system's certificate store, so company CAs work.
+
+Assignees and reporters are added to the **people directory**, see
+[People Autocomplete](#people-autocomplete).
+
+### People Autocomplete
+
+`~/.medusa/people.json` collects people (name, email, JIRA id, where they
+were seen) from JIRA issues and from the people added to projects. When adding
+a person to a project, typing a name or email suggests matching people;
+picking one fills in name and email. The directory lives in the Medusa home,
+not in the projects folder. Slack users will be added later.
 
 ### Slack
 
@@ -445,8 +476,9 @@ send invitations, and Outlook on the web/new Outlook fetch subscriptions from
 Microsoft's servers, which cannot reach `localhost` — so this feed only works
 with clients that fetch locally.
 
-**People autocomplete:** people are looked up from **JIRA and Slack** users
-(name, email, IDs), cached in `~/.medusa/index/`. No directory/Graph access is
+**People autocomplete:** people come from **JIRA** (and later Slack) users
+and from your projects (name, email, IDs), see
+[People Autocomplete](#people-autocomplete). No directory/Graph access is
 needed.
 
 A full Microsoft Graph integration (directory search, true two-way calendar

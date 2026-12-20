@@ -18,10 +18,12 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::config::Config;
-use crate::paths::MedusaHome;
+use crate::jira;
+use crate::paths::{MedusaHome, write_secret};
+use crate::people;
 use crate::project::STATUSES;
 use crate::service;
-use crate::store::{ProjectInput, Store, StoreError};
+use crate::store::{Project, ProjectInput, Store, StoreError, today};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -38,6 +40,8 @@ pub struct AppState {
     port: AtomicU16,
     restart: Notify,
     quit: AtomicBool,
+    /// Cached JIRA issue data (persisted to `~/.medusa/index/jira.json`).
+    jira_cache: RwLock<jira::Cache>,
 }
 
 type Shared = Arc<AppState>;
@@ -45,7 +49,9 @@ type Shared = Arc<AppState>;
 /// Runs the server until SIGINT/SIGTERM. Rebinds when the port changes.
 pub async fn run(home: MedusaHome) -> Result<()> {
     let config = Config::load(&home)?;
+    let jira_cache = jira::Cache::load(&home.jira_cache_file());
     let state = Arc::new(AppState {
+        jira_cache: RwLock::new(jira_cache),
         home,
         port: AtomicU16::new(config.port),
         config: RwLock::new(config),
@@ -53,6 +59,8 @@ pub async fn run(home: MedusaHome) -> Result<()> {
         restart: Notify::new(),
         quit: AtomicBool::new(false),
     });
+
+    tokio::spawn(jira_refresh_loop(state.clone()));
 
     let signals = state.clone();
     tokio::spawn(async move {
@@ -115,6 +123,13 @@ pub fn router(state: Shared) -> Router {
         .route("/api/groups/rename", post(rename_group))
         .route("/api/groups/delete", post(delete_group))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route(
+            "/api/secrets/jira_token",
+            axum::routing::put(put_jira_token),
+        )
+        .route("/api/jira/test", post(test_jira))
+        .route("/api/jira/refresh", post(refresh_jira))
+        .route("/api/people", get(list_people))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
@@ -232,6 +247,15 @@ struct Status {
     roles: Vec<String>,
     date_labels: Vec<String>,
     statuses: &'static [&'static str],
+    jira: JiraStatus,
+}
+
+#[derive(Serialize)]
+struct JiraStatus {
+    base_url: String,
+    token_set: bool,
+    /// Base URL and token are configured.
+    ready: bool,
 }
 
 async fn status(State(state): State<Shared>) -> Json<Status> {
@@ -248,6 +272,14 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
         roles: config.roles.available.clone(),
         date_labels: config.dates.labels.clone(),
         statuses: STATUSES,
+        jira: {
+            let token_set = jira::token(&state.home, &config.jira).is_some();
+            JiraStatus {
+                base_url: config.jira.base_url.trim().to_string(),
+                token_set,
+                ready: token_set && !config.jira.base_url.trim().is_empty(),
+            }
+        },
     })
 }
 
@@ -263,44 +295,259 @@ struct IdQuery {
     id: String,
 }
 
-async fn get_project(
-    State(state): State<Shared>,
-    Query(q): Query<IdQuery>,
-) -> ApiResult<crate::store::Project> {
-    Ok(Json(store(&state).await?.load(&q.id)?))
+/// Adds cached JIRA data to the project's JIRA links.
+async fn annotate(state: &AppState, mut project: Project) -> Json<Project> {
+    let config = state.config.read().await.jira.clone();
+    let cache = state.jira_cache.read().await;
+    for link in &mut project.links {
+        // Only links on the configured JIRA: the cache is keyed by issue key.
+        if link.kind == "jira" && jira::is_configured_host(&config, &link.url) {
+            link.jira = jira::issue_key(&link.url).and_then(|key| cache.issues.get(&key).cloned());
+        }
+    }
+    Json(project)
+}
+
+/// Adds the project's people to the people directory. Best effort: the
+/// project is already saved. Callers hold the write lock.
+fn remember_people(home: &MedusaHome, project: &Project) {
+    let path = home.people_file();
+    let result = people::Directory::load(&path).and_then(|mut dir| {
+        let today = today();
+        let mut changed = false;
+        for p in &project.people {
+            changed |= dir.upsert(people::Person {
+                name: p.name.clone(),
+                email: p.email.clone(),
+                sources: vec!["project".into()],
+                last_seen: today.clone(),
+                ..Default::default()
+            });
+        }
+        if changed { dir.save(&path) } else { Ok(()) }
+    });
+    if let Err(e) = result {
+        eprintln!("warning: updating the people directory: {e:#}");
+    }
+}
+
+async fn get_project(State(state): State<Shared>, Query(q): Query<IdQuery>) -> ApiResult<Project> {
+    let project = store(&state).await?.load(&q.id)?;
+    Ok(annotate(&state, project).await)
 }
 
 async fn create_project(
     State(state): State<Shared>,
     Json(input): Json<ProjectInput>,
-) -> ApiResult<crate::store::Project> {
+) -> ApiResult<Project> {
     let _guard = state.write_lock.lock().await;
-    Ok(Json(store(&state).await?.create(input)?))
+    let project = store(&state).await?.create(input)?;
+    remember_people(&state.home, &project);
+    Ok(annotate(&state, project).await)
 }
 
 async fn update_project(
     State(state): State<Shared>,
     Query(q): Query<IdQuery>,
     Json(input): Json<ProjectInput>,
-) -> ApiResult<crate::store::Project> {
+) -> ApiResult<Project> {
     let _guard = state.write_lock.lock().await;
-    Ok(Json(store(&state).await?.update(&q.id, input)?))
+    let project = store(&state).await?.update(&q.id, input)?;
+    remember_people(&state.home, &project);
+    Ok(annotate(&state, project).await)
 }
 
 async fn archive_project(
     State(state): State<Shared>,
     Query(q): Query<IdQuery>,
-) -> ApiResult<crate::store::Project> {
+) -> ApiResult<Project> {
     let _guard = state.write_lock.lock().await;
-    Ok(Json(store(&state).await?.archive(&q.id)?))
+    let project = store(&state).await?.archive(&q.id)?;
+    Ok(annotate(&state, project).await)
 }
 
 async fn unarchive_project(
     State(state): State<Shared>,
     Query(q): Query<IdQuery>,
-) -> ApiResult<crate::store::Project> {
+) -> ApiResult<Project> {
     let _guard = state.write_lock.lock().await;
-    Ok(Json(store(&state).await?.unarchive(&q.id)?))
+    let project = store(&state).await?.unarchive(&q.id)?;
+    Ok(annotate(&state, project).await)
+}
+
+// --- JIRA and people ----------------------------------------------------------
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn jira_client(state: &AppState) -> Result<jira::Client, ApiError> {
+    let config = state.config.read().await.jira.clone();
+    jira::Client::new(&state.home, &config).ok_or_else(|| {
+        ApiError(
+            StoreError::Conflict("JIRA is not set up yet (Settings → JIRA: URL and token)".into())
+                .into(),
+        )
+    })
+}
+
+/// Fetches issues (blocking HTTP off the async runtime) and stores the results
+/// in the cache and the people directory.
+async fn refresh_issues(
+    state: &AppState,
+    client: jira::Client,
+    keys: Vec<String>,
+) -> Result<Vec<jira::Issue>> {
+    let cached: Vec<Option<jira::Issue>> = {
+        let cache = state.jira_cache.read().await;
+        keys.iter().map(|k| cache.issues.get(k).cloned()).collect()
+    };
+    let issues = tokio::task::spawn_blocking(move || {
+        let now = now_secs();
+        keys.iter()
+            .zip(&cached)
+            .map(|(key, old)| jira::refresh(&client, old.as_ref(), key, now))
+            .collect::<Vec<_>>()
+    })
+    .await?;
+
+    let _guard = state.write_lock.lock().await;
+    {
+        let mut cache = state.jira_cache.write().await;
+        for issue in &issues {
+            cache.issues.insert(issue.key.clone(), issue.clone());
+        }
+        cache.save(&state.home.jira_cache_file())?;
+    }
+    let path = state.home.people_file();
+    let mut dir = people::Directory::load(&path)?;
+    let today = today();
+    let mut changed = false;
+    for issue in issues.iter().filter(|i| i.error.is_empty()) {
+        for person in jira::people_of(issue, &today) {
+            changed |= dir.upsert(person);
+        }
+    }
+    if changed {
+        dir.save(&path)?;
+    }
+    Ok(issues)
+}
+
+#[derive(Deserialize)]
+struct RefreshInput {
+    url: String,
+}
+
+/// Refreshes the issue of one link now (the link's refresh button).
+async fn refresh_jira(
+    State(state): State<Shared>,
+    Json(input): Json<RefreshInput>,
+) -> ApiResult<jira::Issue> {
+    let config = state.config.read().await.jira.clone();
+    let key = jira::issue_key(&input.url)
+        .ok_or_else(|| StoreError::Invalid("the link does not contain a JIRA issue key".into()))?;
+    if !jira::is_configured_host(&config, &input.url) {
+        return Err(StoreError::Invalid(format!(
+            "the link is not on the configured JIRA ({})",
+            if config.base_url.trim().is_empty() {
+                "none set"
+            } else {
+                config.base_url.trim()
+            }
+        ))
+        .into());
+    }
+    let client = jira_client(&state).await?;
+    let mut issues = refresh_issues(&state, client, vec![key]).await?;
+    Ok(Json(issues.remove(0)))
+}
+
+/// Connection test for the settings page.
+async fn test_jira(State(state): State<Shared>) -> ApiResult<jira::User> {
+    let client = jira_client(&state).await?;
+    let user = tokio::task::spawn_blocking(move || client.myself())
+        .await?
+        .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
+    Ok(Json(user))
+}
+
+#[derive(Deserialize)]
+struct SecretInput {
+    value: String,
+}
+
+/// Stores (or, if empty, removes) the JIRA token in `~/.medusa/secrets`.
+async fn put_jira_token(
+    State(state): State<Shared>,
+    Json(input): Json<SecretInput>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.write_lock.lock().await;
+    write_secret(&state.home.secret_file("jira_token"), input.value.trim())?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_people(State(state): State<Shared>) -> ApiResult<Vec<people::Person>> {
+    Ok(Json(
+        people::Directory::load(&state.home.people_file())?.people,
+    ))
+}
+
+/// Keeps the cached data of all JIRA links in active projects fresh: every
+/// minute, issues older than the configured interval (or never fetched) are
+/// refreshed.
+async fn jira_refresh_loop(state: Shared) {
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    loop {
+        if let Err(e) = refresh_stale_issues(&state).await {
+            eprintln!("warning: refreshing JIRA issues: {e:#}");
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+async fn refresh_stale_issues(state: &AppState) -> Result<()> {
+    let config = state.config.read().await.clone();
+    let Some(client) = jira::Client::new(&state.home, &config.jira) else {
+        return Ok(());
+    };
+    let Some(store) = Store::from_config(&config) else {
+        return Ok(());
+    };
+    let scan = tokio::task::spawn_blocking(move || store.scan()).await??;
+    let max_age = u64::from(config.jira.refresh_minutes) * 60;
+    let now = now_secs();
+    let mut keys: Vec<String> = Vec::new();
+    {
+        let cache = state.jira_cache.read().await;
+        for link in scan
+            .projects
+            .iter()
+            .filter(|p| !p.archived)
+            .flat_map(|p| &p.links)
+        {
+            if link.kind != "jira" || !jira::is_configured_host(&config.jira, &link.url) {
+                continue;
+            }
+            let Some(key) = jira::issue_key(&link.url) else {
+                continue;
+            };
+            let stale = cache
+                .issues
+                .get(&key)
+                .is_none_or(|i| now.saturating_sub(i.fetched_at) >= max_age);
+            if stale && !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    if !keys.is_empty() {
+        refresh_issues(state, client, keys).await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

@@ -25,6 +25,8 @@
   --error-strong: #a8453a;
   --soon: #94561a;
   --soon-soft: #f8ead7;
+  --done-soft: #e7efe4;
+  --done-text: #4e6b47;
   /* Type scale: text, secondary details, small caps labels. */
   --fs-body: 1rem;
   --fs-small: 0.85rem;
@@ -69,6 +71,8 @@
     --error-strong: #9a4a40;
     --soon: #e2a466;
     --soon-soft: #3a2d1e;
+    --done-soft: #243022;
+    --done-text: #a8c79e;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
     --shadow-hover: 0 8px 24px rgba(0, 0, 0, 0.35);
     --backdrop: rgba(0, 0, 0, 0.5);
@@ -499,3 +503,40 @@ a.item-sub:hover { color: var(--accent-text); }
   box-shadow: 0 8px 28px rgba(45, 40, 30, 0.2); font-size: var(--fs-body); font-weight: 500;
 }
 .toast.error { background: var(--error-strong); color: #fff; border-radius: var(--radius); }
+
+/* --- JIRA ------------------------------------------------------------------------- */
+
+.jira-info { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; margin-top: 0.3rem; font-size: var(--fs-small); color: var(--muted); }
+.jira-status { font-weight: 600; padding: 0.05rem 0.5rem; border-radius: 999px; white-space: nowrap; }
+.jira-status.cat-new { background: var(--neutral-soft); color: var(--muted); }
+.jira-status.cat-indeterminate { background: var(--accent-soft); color: var(--accent-text); }
+.jira-status.cat-done { background: var(--done-soft); color: var(--done-text); }
+.jira-assignee { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--text); white-space: nowrap; }
+.jira-assignee.unassigned { color: var(--faint); font-style: italic; }
+.avatar.mini { width: 1.35rem; height: 1.35rem; font-size: 0.6rem; }
+.jira-meta { white-space: nowrap; }
+.jira-fetched { color: var(--faint); white-space: nowrap; }
+.jira-error { color: var(--error-text); overflow-wrap: anywhere; }
+.icon-button.refresh { font-size: 1rem; }
+.icon-button.refresh.spinning { opacity: 1; animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .icon-button.refresh.spinning { animation: none; color: var(--accent-text); } }
+.link-button.inline { padding: 0; font-size: inherit; }
+
+/* --- People suggestions ----------------------------------------------------------- */
+
+.suggestions {
+  list-style: none; margin: -0.2rem 0 0; padding: 0.25rem; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--panel); box-shadow: var(--shadow-hover);
+}
+.suggestions li {
+  display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0.5rem; border-radius: 6px;
+  cursor: pointer; font-size: var(--fs-body); font-weight: normal; color: var(--text); min-width: 0;
+}
+.suggestions li.active, .suggestions li:hover { background: var(--accent-soft); }
+.suggestion-name { white-space: nowrap; }
+.suggestion-email { color: var(--muted); font-size: var(--fs-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.suggestion-source {
+  margin-left: auto; flex: none; font-size: var(--fs-label); font-weight: 650; color: var(--muted);
+  background: var(--neutral-soft); padding: 0.05rem 0.4rem; border-radius: 6px;
+}
