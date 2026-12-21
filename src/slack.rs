@@ -543,28 +543,87 @@ impl Client {
     /// `{"type": "message", "channel": "C…", "message": {…}}`.
     fn my_reactions(&self) -> Result<&[Value], String> {
         let result = self.my_reactions.get_or_init(|| {
-            let mut items = Vec::new();
-            let mut cursor = String::new();
-            for page in 0..3 {
-                let mut params = vec![("full", "true"), ("limit", "100")];
-                if !cursor.is_empty() {
-                    params.push(("cursor", cursor.as_str()));
+            match self.reactions_in(None) {
+                Ok(items) => Ok(items),
+                // Enterprise Grid organization tokens need the workspace:
+                // read the reactions in each workspace of the organization.
+                Err(e) if format!("{e:#}").contains("missing_argument") => {
+                    let teams = self.teams().map_err(|e| {
+                        format!("{e:#} (listing the workspaces of the organization token)")
+                    })?;
+                    let mut items = Vec::new();
+                    let mut errors = Vec::new();
+                    for team in teams.iter().take(20) {
+                        match self.reactions_in(Some(team)) {
+                            Ok(found) => items.extend(found),
+                            Err(e) => errors.push(format!("{team}: {e:#}")),
+                        }
+                    }
+                    if items.is_empty() && !errors.is_empty() {
+                        return Err(errors.join("; "));
+                    }
+                    Ok(items)
                 }
-                let v = match self.call("reactions.list", &params) {
-                    Ok(v) => v,
-                    // Later pages failing: keep what was read.
-                    Err(_) if page > 0 => break,
-                    Err(e) => return Err(format!("{e:#}")),
-                };
-                items.extend(v["items"].as_array().cloned().unwrap_or_default());
-                cursor = text(&v["response_metadata"], "next_cursor");
-                if cursor.is_empty() {
-                    break;
-                }
+                Err(e) => Err(format!("{e:#}")),
             }
-            Ok(items)
         });
         result.as_deref().map_err(Clone::clone)
+    }
+
+    /// `reactions.list` (up to 300 items), optionally for one workspace.
+    fn reactions_in(&self, team: Option<&str>) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cursor = String::new();
+        for page in 0..3 {
+            let mut params = vec![("full", "true"), ("limit", "100")];
+            if let Some(team) = team {
+                params.push(("team_id", team));
+            }
+            if !cursor.is_empty() {
+                params.push(("cursor", cursor.as_str()));
+            }
+            let v = match self.call("reactions.list", &params) {
+                Ok(v) => v,
+                // Later pages failing: keep what was read.
+                Err(_) if page > 0 => break,
+                Err(e) => return Err(e),
+            };
+            items.extend(v["items"].as_array().cloned().unwrap_or_default());
+            cursor = text(&v["response_metadata"], "next_cursor");
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /// The workspaces (team ids) an organization token covers.
+    fn teams(&self) -> Result<Vec<String>> {
+        let mut teams = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..5 {
+            let mut params = vec![("limit", "100")];
+            if !cursor.is_empty() {
+                params.push(("cursor", cursor.as_str()));
+            }
+            let v = self.call("auth.teams.list", &params)?;
+            teams.extend(
+                v["teams"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| text(t, "id"))
+                    .filter(|id| !id.is_empty()),
+            );
+            cursor = text(&v["response_metadata"], "next_cursor");
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        if teams.is_empty() {
+            bail!("Slack listed no workspaces for this token");
+        }
+        Ok(teams)
     }
 
     fn paged(&self, method: &str, params: &[(&str, &str)]) -> Result<Vec<Value>> {
@@ -606,6 +665,9 @@ fn explain(error: &str, needed: Option<&str>) -> String {
         }
         "not_in_channel" => "you are not a member of this conversation (not_in_channel)".into(),
         "thread_not_found" | "message_not_found" => "message not found (thread_not_found)".into(),
+        "missing_argument" => {
+            "Slack needs the workspace for this call (missing_argument), as with Enterprise Grid organization tokens".into()
+        }
         "not_allowed_token_type" => {
             "this is not a user token: use a Slack user token (xoxp-…), not a bot token".into()
         }

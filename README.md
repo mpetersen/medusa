@@ -524,7 +524,9 @@ The scopes must be **User Token Scopes** (in an app manifest:
 `oauth_config.scopes.user`, not `…scopes.bot`). A token keeps the scopes it
 was created with: after adding scopes to the app, **reinstall the app** to
 the workspace and add the new user token in Medusa (and remove the old one).
-Settings → Slack shows the scopes each token really has.
+Settings → Slack shows the scopes each token really has. Enterprise Grid
+organization tokens work as well: where Slack needs the workspace (e.g. for
+your reactions), Medusa asks for each workspace of the organization.
 
 You can **reuse an existing token**, e.g. one you already created for a Slack
 MCP server, as long as it is a user token with these scopes. Bot tokens
