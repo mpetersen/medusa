@@ -53,7 +53,6 @@ const projectHref = (id) => `#/project/${enc(id)}`;
 const isSafeUrl = (url) => /^(https?|obsidian):\/\//i.test(url);
 const LINK_KINDS = ["wiki", "jira", "slack", "other"];
 const LINK_KIND_LABELS = { wiki: "Wiki", jira: "JIRA", slack: "Slack", other: "Other" };
-const KIND_ICONS = { wiki: "📄", jira: "🎫", slack: "💬", other: "🔗" };
 
 /**
  * The JIRA issue key in a URL, e.g. `AUTH-123` from `…/browse/AUTH-123` or
@@ -335,7 +334,13 @@ function todoStats(p) {
   const open = [p.todos || [], ...p.links.map((l) => l.todos || [])].flat().filter((t) => !t.done);
   const overdue = open.filter((t) => t.due && daysUntil(t.due) < 0);
   const soon = open.filter((t) => t.due && dateTone(t.due) === "soon");
-  return { open, overdue, soon };
+  const rest = open.filter((t) => !overdue.includes(t) && !soon.includes(t));
+  return { open, overdue, soon, rest };
+}
+
+/** A coloured dot and a number (project cards); nothing for zero. */
+function tally(kind, n, title) {
+  return n ? h("span", { class: `todo-tally ${kind}`, title }, h("span", { class: "dot", "aria-hidden": "true" }), n) : null;
 }
 
 function formatDate(iso) {
@@ -739,7 +744,7 @@ function projectCard(p, onTag, { showGroup = false } = {}) {
     showGroup && p.group ? h("div", { class: "card-group" }, p.group) : null,
     desc ? h("p", { class: "card-desc" }, desc.slice(0, 240)) : null,
     p.tags.length ? h("div", { class: "card-tags" }, tagChips(p.tags, onTag)) : null,
-    next || todos.open.length || p.people.length
+    next || todos.open.length
       ? h(
           "div",
           { class: "card-foot" },
@@ -754,16 +759,9 @@ function projectCard(p, onTag, { showGroup = false } = {}) {
           h(
             "span",
             { class: "card-links" },
-            todos.overdue.length
-              ? h("span", { class: "todo-chip overdue", title: `Overdue:\n${list(todos.overdue)}` }, `${todos.overdue.length} overdue`)
-              : null,
-            todos.soon.length
-              ? h("span", { class: "todo-chip soon", title: `Due within a week:\n${list(todos.soon)}` }, `${todos.soon.length} due soon`)
-              : null,
-            !todos.overdue.length && !todos.soon.length && todos.open.length
-              ? h("span", { class: "todo-count", title: `${todos.open.length} open todo${todos.open.length === 1 ? "" : "s"}, none due soon` }, `☐ ${todos.open.length}`)
-              : null,
-            p.people.length ? h("span", { class: "people-count", title: p.people.map((x) => x.name || x.email).join(", ") }, `👤 ${p.people.length}`) : null,
+            tally("overdue", todos.overdue.length, `Overdue:\n${list(todos.overdue)}`),
+            tally("soon", todos.soon.length, `Due within a week:\n${list(todos.soon)}`),
+            tally("open", todos.rest.length, `${todos.rest.length} other open todo${todos.rest.length === 1 ? "" : "s"}`),
           ),
         )
       : null,
@@ -1504,7 +1502,6 @@ async function viewProject(id) {
       blank: () => ({ title: "", url: "", kind: "", authors: [], monitor: true, description: "", todos: [] }),
       groups: { of: (l) => l.kind || "other", label: (k) => LINK_KIND_LABELS[k] || k, order: LINK_KINDS },
       view: (l) => [
-        h("span", { class: "item-icon", title: l.kind || "link" }, KIND_ICONS[l.kind] || "🔗"),
         h(
           "span",
           { class: "item-main" },
@@ -1542,7 +1539,7 @@ async function viewProject(id) {
           "select",
           {},
           h("option", { value: "" }, "auto-detect"),
-          LINK_KINDS.map((k) => h("option", { value: k, selected: d.kind === k }, `${KIND_ICONS[k]} ${k}`)),
+          LINK_KINDS.map((k) => h("option", { value: k, selected: d.kind === k }, LINK_KIND_LABELS[k] || k)),
         );
         const monitor = h("input", { type: "checkbox", checked: !!d.monitor });
         const monitorField = h(
@@ -1695,7 +1692,6 @@ async function viewProject(id) {
             render();
           },
         }),
-        t.slack ? h("span", { class: "todo-source", title: "From Slack" }, "💬") : null,
         h("span", { class: "todo-text" }, inline(t.text)),
         h(
           "span",

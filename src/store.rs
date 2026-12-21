@@ -462,7 +462,9 @@ impl Store {
     }
 
     /// Appends todos (e.g. from Slack) to the link with `url`, skipping those
-    /// whose Slack id is already there. Returns how many were added.
+    /// whose Slack id is already there. Also sets the created date of the
+    /// link's Slack todos to the date of their message (earlier versions used
+    /// the date they were added). Returns how many todos were added.
     pub fn add_link_todos(&self, id: &str, url: &str, todos: &[Todo]) -> Result<usize> {
         validate_rel(id, "project id")?;
         let file = self.dir_of(id).join(PROJECT_FILE);
@@ -488,7 +490,16 @@ impl Store {
             link.todos.push(todo.clone());
             added += 1;
         }
-        if added > 0 {
+        let mut dated = false;
+        for todo in &mut link.todos {
+            if let Some(date) = slack_id(todo).and_then(|ts| slack_date(&ts))
+                && todo.created != date
+            {
+                todo.created = date;
+                dated = true;
+            }
+        }
+        if added > 0 || dated {
             write_atomic(&file, doc.render()?.as_bytes())?;
         }
         Ok(added)
@@ -937,6 +948,12 @@ pub fn today() -> String {
 }
 
 /// Converts days since 1970-01-01 to `YYYY-MM-DD` (Howard Hinnant's algorithm).
+/// The date (UTC, `YYYY-MM-DD`) of a Slack message id (`1700000123.000200`).
+pub fn slack_date(ts: &str) -> Option<String> {
+    let secs: i64 = ts.split('.').next()?.parse().ok()?;
+    (secs > 0).then(|| civil_date(secs.div_euclid(86_400)))
+}
+
 fn civil_date(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -1473,6 +1490,39 @@ mod tests {
         fill_input_links(&mut links, &lookup);
         assert_eq!(links[0].title, "Fetched A-1");
         assert_eq!(links[1].title, "Mine");
+    }
+
+    #[test]
+    fn slack_todo_dates() {
+        assert_eq!(
+            slack_date("1700000000.000100").as_deref(),
+            Some("2023-11-14")
+        );
+        assert_eq!(slack_date("garbage"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let mut new = input("X", "");
+        new.links = vec![LinkDto {
+            url: "https://acme.slack.com/archives/C1".into(),
+            ..Default::default()
+        }];
+        s.create(new).unwrap();
+        let todo = |ts: &str, created: &str| Todo {
+            text: format!("t {ts}"),
+            created: created.into(),
+            extra: vec![("slack".into(), ts.into())],
+            ..Default::default()
+        };
+        let url = "https://acme.slack.com/archives/C1";
+        // Added with a wrong (e.g. "today") date: corrected on the next call.
+        assert_eq!(
+            s.add_link_todos("X", url, &[todo("1700000000.000100", "2026-12-21")])
+                .unwrap(),
+            1
+        );
+        assert_eq!(s.add_link_todos("X", url, &[]).unwrap(), 0);
+        let p = s.load("X").unwrap();
+        assert_eq!(p.links[0].todos[0].created, "2023-11-14");
     }
 
     #[test]

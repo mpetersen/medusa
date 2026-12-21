@@ -872,12 +872,16 @@ async fn refresh_threads(
                     .iter()
                     .filter(|m| !slack_state.handled.contains_key(&m.ts))
                     .collect();
-                if !projects.is_empty() && !new.is_empty() {
+                // Also with no new todos: fixes the created dates of existing
+                // Slack todos (written only if anything changed).
+                if !projects.is_empty() {
                     let todos: Vec<crate::todos::Todo> = new
                         .iter()
                         .map(|m| crate::todos::Todo {
                             text: format!("{} [↗]({})", m.text, m.permalink),
-                            created: today.clone(),
+                            // The day of the message, not the day it was found.
+                            created: crate::store::slack_date(&m.ts)
+                                .unwrap_or_else(|| today.clone()),
                             extra: vec![("slack".into(), m.ts.clone())],
                             notes: if m.context.is_empty() {
                                 Vec::new()

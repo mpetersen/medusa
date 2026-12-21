@@ -389,8 +389,8 @@ above):
 
 In the web UI, links are grouped by kind. Todos are shown below their link;
 clicking a todo turns it into a small form (text, due date), the checkbox
-marks it done. Project cards show how many todos are overdue or due within a
-week (else the number of open todos).
+marks it done. Project cards show the open todos as coloured dots with numbers:
+red for overdue, orange for due within a week, grey for the others.
 
 Links in the front matter (written by earlier versions) are still read and
 moved into the `## Links` section on the next save.
@@ -504,7 +504,8 @@ For these links:
   age (via the list of your reactions; needs `reactions:read`). If your
   reactions cannot be read, the link says why; the tooltip of "👁 monitored"
   shows the last check and how many of your todo reactions it found.
-- Each such todo carries the message id (`slack: 1700000123.000200`). A
+- Each such todo carries the message id (`slack: 1700000123.000200`); its
+  `created` date is the date of the Slack message (UTC). A
   message becomes a todo only once, even if you delete the todo; handled
   messages are remembered in `~/.medusa/slack.json`.
 - Posters, thread starters, and DM members are added to the people directory
