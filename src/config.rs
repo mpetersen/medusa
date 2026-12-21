@@ -20,6 +20,35 @@ pub struct Config {
     pub jira: JiraConfig,
     pub wiki: WikiConfig,
     pub slack: SlackConfig,
+    pub meetings: MeetingsConfig,
+}
+
+/// Meetings (dropped Outlook invitations).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeetingsConfig {
+    /// Your own email addresses: you are not added to the people of a
+    /// project when a meeting is dropped.
+    pub my_emails: Vec<String>,
+}
+
+impl Config {
+    /// Your email addresses: the configured ones and the JIRA/wiki accounts.
+    pub fn my_emails(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for email in self
+            .meetings
+            .my_emails
+            .iter()
+            .chain([&self.jira.email, &self.wiki.email])
+        {
+            let email = email.trim();
+            if !email.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(email)) {
+                out.push(email.to_string());
+            }
+        }
+        out
+    }
 }
 
 /// Slack integration. The (user) token is read from `token_env` if set, else
@@ -134,6 +163,7 @@ impl Default for Config {
             jira: JiraConfig::default(),
             wiki: WikiConfig::default(),
             slack: SlackConfig::default(),
+            meetings: MeetingsConfig::default(),
         }
     }
 }

@@ -11,6 +11,7 @@ use serde_norway::Value;
 
 use crate::links::{self, Link};
 use crate::markdown::split_section;
+use crate::meetings::{self, Meeting};
 use crate::members;
 pub use crate::members::Person;
 use crate::todos::{self, Todo};
@@ -296,7 +297,7 @@ pub fn detect_link_kind(url: &str) -> &'static str {
 pub struct ProjectDoc {
     pub front: FrontMatter,
     /// Markdown body without the leading `# Title` heading and without the
-    /// `## People`, `## Todos` and `## Links` sections.
+    /// `## People`, `## Todos`, `## Links` and `## Meetings` sections.
     pub description: String,
     /// The `## People` section.
     pub people: Vec<Person>,
@@ -310,6 +311,10 @@ pub struct ProjectDoc {
     pub links: Vec<Link>,
     /// Lines of the links section that do not belong to a link (kept).
     pub link_notes: Vec<String>,
+    /// The `## Meetings` section.
+    pub meetings: Vec<Meeting>,
+    /// Lines of the meetings section that do not belong to a meeting (kept).
+    pub meeting_notes: Vec<String>,
 }
 
 impl ProjectDoc {
@@ -334,7 +339,11 @@ impl ProjectDoc {
                 body = body[first.len()..].trim_start_matches(['\n', '\r']);
             }
         }
-        let (rest, section) = split_section(body, "Links");
+        let (rest, section) = split_section(body, "Meetings");
+        let (meetings, meeting_notes) = section
+            .map(|lines| meetings::parse_section(&lines))
+            .unwrap_or_default();
+        let (rest, section) = split_section(&rest, "Links");
         let (mut links, link_notes) = section
             .map(|lines| links::parse_section(&lines))
             .unwrap_or_default();
@@ -369,6 +378,8 @@ impl ProjectDoc {
             todo_notes,
             links,
             link_notes,
+            meetings,
+            meeting_notes,
         })
     }
 
@@ -382,11 +393,12 @@ impl ProjectDoc {
             out.push_str(description);
             out.push('\n');
         }
-        // Order: description, people, todos, links.
+        // Order: description, people, todos, links, meetings.
         for section in [
             members::render_section(&self.people, &self.people_notes),
             todos::render_section(&self.todos, &self.todo_notes),
             links::render_section(&self.links, &self.link_notes),
+            meetings::render_section(&self.meetings, &self.meeting_notes),
         ] {
             if !section.is_empty() {
                 out.push('\n');
@@ -508,7 +520,7 @@ Move all services to Okta.
             "{rendered}"
         );
         assert!(rendered.ends_with(
-            "- one\n\n## People\n\n| Name | Email | Role | slack |\n| --- | --- | --- | --- |\n| Jane Doe | jane@example.com | architect | U012 |\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - monitor: true\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n"
+            "- one\n\n## People\n\n- Jane Doe <jane@example.com>\n  - role: architect\n  - slack: U012\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - monitor: true\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n"
         ), "{rendered}");
         assert_eq!(ProjectDoc::parse(&rendered).unwrap(), doc);
     }

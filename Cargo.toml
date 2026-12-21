@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
+jiff = "1.1.1"
+mail-parser = "1.0.6"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 serde = { version = "1.0.230", features = ["derive"] }

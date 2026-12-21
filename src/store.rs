@@ -11,7 +11,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::ical::{Invite, Participant};
 use crate::links::{Link, kind_rank};
+use crate::meetings;
 use crate::paths::write_atomic;
 use crate::project::{
     FrontMatter, PROJECT_FILE, Person, ProjectDate, ProjectDoc, STATUSES, detect_link_kind,
@@ -57,6 +59,8 @@ pub struct Project {
     /// The project's own todos (the `## Todos` section).
     pub todos: Vec<TodoDto>,
     pub links: Vec<LinkDto>,
+    /// Meetings, newest first.
+    pub meetings: Vec<MeetingDto>,
     pub dates: Vec<DateDto>,
     pub description: String,
     /// Server time (unix milliseconds) the project was read; sent back on saves
@@ -109,6 +113,98 @@ pub struct LinkDto {
     pub slack: Option<crate::slack::Thread>,
 }
 
+/// A meeting (from an Outlook invitation), see [`crate::meetings`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct MeetingDto {
+    /// Identifies the meeting within the project (calendar uid and occurrence).
+    pub key: String,
+    pub title: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// `HH:MM`, empty for all-day meetings.
+    pub time: String,
+    /// `HH:MM`, or `YYYY-MM-DD [HH:MM]` on another day; may be empty.
+    pub end: String,
+    pub location: String,
+    pub online: String,
+    /// `cancelled` or empty.
+    pub status: String,
+    pub organizer: Option<ParticipantDto>,
+    pub participants: Vec<ParticipantDto>,
+    pub description: String,
+    pub attachments: Vec<AttachmentDto>,
+    pub todos: Vec<TodoDto>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParticipantDto {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+/// A file attached to a meeting (`url` empty) or a link.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AttachmentDto {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// A meeting as edited in the web UI. Calendar ids and unknown properties
+/// of an existing meeting (matched by `key`) are kept; a meeting without a
+/// key is new.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MeetingInput {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub time: String,
+    #[serde(default)]
+    pub end: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub online: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub organizer: Option<ParticipantDto>,
+    #[serde(default)]
+    pub participants: Vec<ParticipantDto>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentDto>,
+    #[serde(default)]
+    pub todos: Vec<TodoDto>,
+}
+
+/// What dropping a file on a project did, per meeting in it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportResult {
+    /// The dropped file.
+    pub source: String,
+    pub title: String,
+    pub date: String,
+    /// `created`, `updated`, `unchanged`, `older` or `error`.
+    pub outcome: String,
+    pub message: String,
+    /// Date and time from the invitation (`YYYY-MM-DD HH:MM`).
+    pub when: String,
+    /// Date and time of the saved meeting it updates, if any.
+    pub previous_when: String,
+    /// Dry run: updating only the date and time would give a different
+    /// result than updating everything (worth asking).
+    pub ask: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TodoDto {
     pub text: String,
@@ -148,6 +244,9 @@ pub struct ProjectInput {
     pub dates: Vec<DateDto>,
     #[serde(default)]
     pub description: String,
+    /// The meetings; `None` keeps the stored ones.
+    #[serde(default)]
+    pub meetings: Option<Vec<MeetingInput>>,
     /// `Project::loaded_at` of the data the UI edited. Todos added by Medusa
     /// after that time (e.g. from Slack) are kept even if missing here.
     #[serde(default)]
@@ -342,6 +441,7 @@ impl Store {
                 })
                 .collect(),
             todos: doc.todos.into_iter().map(todo_dto).collect(),
+            meetings: doc.meetings.into_iter().map(meeting_dto).collect(),
             dates: front
                 .dates
                 .into_iter()
@@ -385,6 +485,7 @@ impl Store {
         let current = self.load(id)?;
         let file = self.dir_of(id).join(PROJECT_FILE);
         let mut doc = ProjectDoc::parse(&std::fs::read_to_string(&file)?)?;
+        let old_meetings = doc.meetings.clone();
         apply_input(&mut doc, &input);
 
         let mut id = id.to_string();
@@ -406,7 +507,177 @@ impl Store {
             &self.dir_of(&id).join(PROJECT_FILE),
             doc.render()?.as_bytes(),
         )?;
+        // Files of removed attachments and meetings.
+        meetings::prune_files(&old_meetings, &doc.meetings, &self.dir_of(&id));
         self.load(&id)
+    }
+
+    /// Creates or updates meetings from dropped files (`.ics` or `.eml`):
+    /// see [`crate::meetings::import`]. Participants that are not in the
+    /// project yet are added to its people, except `me` (email addresses).
+    /// Times are converted to `local`.
+    ///
+    /// A dry run changes nothing; it reports what would happen with
+    /// `update`, and (`ask`) which updates would differ between
+    /// `Update::All` and `Update::Schedule`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_meetings(
+        &self,
+        id: &str,
+        files: &[(String, Vec<u8>)],
+        me: &[String],
+        local: &jiff::tz::TimeZone,
+        update: meetings::Update,
+        dry_run: bool,
+    ) -> Result<(Project, Vec<ImportResult>)> {
+        let project = self.load(id)?;
+        if project.archived {
+            return Err(invalid("archived projects are read-only"));
+        }
+        let dir = self.dir_of(id);
+        let file = dir.join(PROJECT_FILE);
+        let mut doc = ProjectDoc::parse(&std::fs::read_to_string(&file)?)?;
+        let mut results = Vec::new();
+        let mut participants: Vec<Participant> = Vec::new();
+        for (name, data) in files {
+            let invites = match crate::ical::read_invites(name, data, local) {
+                Ok(invites) => invites,
+                Err(e) => {
+                    results.push(ImportResult {
+                        source: name.clone(),
+                        title: String::new(),
+                        date: String::new(),
+                        outcome: "error".into(),
+                        message: format!("{e:#}"),
+                        when: String::new(),
+                        previous_when: String::new(),
+                        ask: false,
+                    });
+                    continue;
+                }
+            };
+            for invite in invites {
+                let when = |date: &str, time: &str| format!("{date} {time}").trim().to_string();
+                let previous_when = doc
+                    .meetings
+                    .iter()
+                    .find(|m| m.uid == invite.uid.trim() && m.recurrence_id == invite.recurrence_id)
+                    .map(|m| when(&m.date, &m.time))
+                    .unwrap_or_default();
+                let mut ask = false;
+                if dry_run {
+                    let mut schedule = doc.meetings.clone();
+                    let only_schedule = meetings::import(
+                        &mut schedule,
+                        &dir,
+                        &invite,
+                        meetings::Update::Schedule,
+                        false,
+                    );
+                    let mut all = doc.meetings.clone();
+                    let everything =
+                        meetings::import(&mut all, &dir, &invite, meetings::Update::All, false);
+                    ask = matches!(everything, Ok(meetings::Outcome::Updated))
+                        && (all != schedule
+                            || !matches!(only_schedule, Ok(meetings::Outcome::Updated)));
+                }
+                let result = meetings::import(&mut doc.meetings, &dir, &invite, update, !dry_run);
+                let (outcome, message) = match result {
+                    Ok(outcome) => (outcome.as_str().to_string(), String::new()),
+                    Err(e) => ("error".to_string(), format!("{e:#}")),
+                };
+                if outcome != "error" && outcome != "older" {
+                    collect_participants(&invite, me, &mut participants);
+                }
+                results.push(ImportResult {
+                    source: name.clone(),
+                    title: invite.title.clone(),
+                    date: invite.date.clone(),
+                    outcome,
+                    message,
+                    when: when(&invite.date, &invite.time),
+                    previous_when,
+                    ask,
+                });
+            }
+        }
+        if dry_run {
+            return Ok((self.load(id)?, results));
+        }
+        for p in participants {
+            // Matched by email, else by name if one of the emails is unknown.
+            let by_email = doc
+                .people
+                .iter()
+                .any(|x| !p.email.is_empty() && x.email.eq_ignore_ascii_case(&p.email));
+            let by_name = doc.people.iter_mut().find(|x| {
+                !p.name.is_empty()
+                    && x.name.eq_ignore_ascii_case(&p.name)
+                    && (p.email.is_empty() || x.email.is_empty())
+            });
+            if let Some(x) = by_name.filter(|_| !by_email) {
+                if x.email.is_empty() && !p.email.is_empty() {
+                    x.email = p.email;
+                }
+            } else if !by_email {
+                doc.people.push(Person {
+                    name: p.name,
+                    email: p.email,
+                    ..Default::default()
+                });
+            }
+        }
+        let text = doc.render()?;
+        if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+            write_atomic(&file, text.as_bytes())?;
+        }
+        Ok((self.load(id)?, results))
+    }
+
+    /// Attaches files to the meeting with `key` (stored in the project's
+    /// attachments folder).
+    pub fn attach_files(
+        &self,
+        id: &str,
+        key: &str,
+        files: &[(String, Vec<u8>)],
+    ) -> Result<Project> {
+        let project = self.load(id)?;
+        if project.archived {
+            return Err(invalid("archived projects are read-only"));
+        }
+        let dir = self.dir_of(id);
+        let file = dir.join(PROJECT_FILE);
+        let mut doc = ProjectDoc::parse(&std::fs::read_to_string(&file)?)?;
+        let index = doc
+            .meetings
+            .iter()
+            .position(|m| m.key() == key)
+            .ok_or_else(|| StoreError::NotFound("the meeting was not found".into()))?;
+        let mut meeting = doc.meetings[index].clone();
+        for (name, content) in files {
+            meetings::add_file(
+                &doc.meetings,
+                Some(index),
+                &mut meeting,
+                &dir,
+                name,
+                content,
+                true,
+            )?;
+        }
+        doc.meetings[index] = meeting;
+        write_atomic(&file, doc.render()?.as_bytes())?;
+        self.load(id)
+    }
+
+    /// The path of a file attached to a meeting.
+    pub fn meeting_attachment(&self, id: &str, name: &str) -> Result<PathBuf> {
+        validate_rel(id, "project id")?;
+        if !self.dir_of(id).join(PROJECT_FILE).is_file() {
+            return Err(StoreError::NotFound(format!("project {id} not found")).into());
+        }
+        meetings::attachment_path(&self.dir_of(id), name)
     }
 
     /// Moves a project into the archive folder, keeping its group path.
@@ -626,6 +897,183 @@ impl Store {
     }
 }
 
+/// A stored meeting for the web UI.
+fn meeting_dto(m: crate::meetings::Meeting) -> MeetingDto {
+    let participant = |p: Participant| ParticipantDto {
+        name: p.name,
+        email: p.email,
+    };
+    MeetingDto {
+        key: m.key(),
+        organizer: m.organizer().map(participant),
+        participants: m.participants().into_iter().map(participant).collect(),
+        title: m.title,
+        date: m.date,
+        time: m.time,
+        end: m.end,
+        location: m.location,
+        online: m.online,
+        status: m.status,
+        description: m.description,
+        attachments: m
+            .attachments
+            .into_iter()
+            .map(|a| AttachmentDto {
+                name: a.name,
+                url: a.url,
+            })
+            .collect(),
+        todos: m.todos.into_iter().map(todo_dto).collect(),
+    }
+}
+
+/// Normalizes and checks a meeting from the UI.
+fn clean_meeting(m: &mut MeetingInput) -> Result<()> {
+    let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    m.title = line(&m.title);
+    if m.title.is_empty() {
+        return Err(invalid("a meeting needs a title"));
+    }
+    m.date = m.date.trim().into();
+    if !is_valid_date(&m.date) {
+        return Err(invalid(format!(
+            "meeting {:?} needs a valid date (YYYY-MM-DD)",
+            m.title
+        )));
+    }
+    let is_time = |t: &str| {
+        let b = t.as_bytes();
+        b.len() == 5
+            && b[2] == b':'
+            && t[..2].parse::<u8>().is_ok_and(|h| h < 24)
+            && t[3..].parse::<u8>().is_ok_and(|m| m < 60)
+    };
+    m.time = m.time.trim().into();
+    m.end = line(&m.end);
+    if !m.time.is_empty() && !is_time(&m.time) {
+        return Err(invalid(format!(
+            "meeting {:?}: invalid time {:?} (HH:MM)",
+            m.title, m.time
+        )));
+    }
+    // `HH:MM`, or `YYYY-MM-DD [HH:MM]` on another day.
+    let end_ok = m.end.is_empty()
+        || is_time(&m.end)
+        || match m.end.split_once(' ') {
+            Some((d, t)) => is_valid_date(d) && is_time(t),
+            None => is_valid_date(&m.end),
+        };
+    if !end_ok {
+        return Err(invalid(format!(
+            "meeting {:?}: invalid end {:?}",
+            m.title, m.end
+        )));
+    }
+    m.location = line(&m.location);
+    m.online = m.online.trim().into();
+    if !m.online.is_empty()
+        && !(m.online.starts_with("https://") || m.online.starts_with("http://"))
+    {
+        return Err(invalid(format!(
+            "meeting {:?}: the online link must start with https://",
+            m.title
+        )));
+    }
+    m.status = match m.status.trim() {
+        "" => String::new(),
+        "cancelled" => "cancelled".into(),
+        s => return Err(invalid(format!("unknown meeting status {s:?}"))),
+    };
+    for p in m.participants.iter_mut().chain(m.organizer.as_mut()) {
+        p.name = line(&p.name).replace(['<', '>'], "");
+        p.email = p.email.trim().replace(['<', '>', ' '], "");
+    }
+    m.participants
+        .retain(|p| !p.name.is_empty() || !p.email.is_empty());
+    if m.organizer
+        .as_ref()
+        .is_some_and(|o| o.name.is_empty() && o.email.is_empty())
+    {
+        m.organizer = None;
+    }
+    m.description = m.description.trim().replace("\r\n", "\n");
+    m.attachments
+        .retain(|a| !a.name.trim().is_empty() || !a.url.trim().is_empty());
+    for a in &mut m.attachments {
+        a.name = line(&a.name);
+        a.url = a.url.trim().into();
+        if a.url.is_empty() {
+            meetings::check_name(&a.name)?;
+        } else if !(a.url.starts_with("https://") || a.url.starts_with("http://")) {
+            return Err(invalid(format!(
+                "attachment {:?} must start with https://",
+                a.url
+            )));
+        } else if a.name.is_empty() {
+            a.name = a.url.clone();
+        }
+    }
+    clean_todos(&mut m.todos)
+}
+
+/// Applies meetings from the UI, keeping calendar ids and unknown
+/// properties of existing meetings (matched by key).
+fn apply_meetings(doc: &mut ProjectDoc, inputs: &[MeetingInput]) {
+    let old = std::mem::take(&mut doc.meetings);
+    let render = |p: &ParticipantDto| {
+        Participant {
+            name: p.name.clone(),
+            email: p.email.clone(),
+        }
+        .render()
+    };
+    doc.meetings = inputs
+        .iter()
+        .map(|m| {
+            let previous = old.iter().find(|o| !m.key.is_empty() && o.key() == m.key);
+            let mut meeting = previous.cloned().unwrap_or_default();
+            if meeting.uid.is_empty() {
+                meeting.uid = meetings::new_uid();
+            }
+            meeting.title = m.title.clone();
+            meeting.date = m.date.clone();
+            meeting.time = m.time.clone();
+            meeting.end = m.end.clone();
+            meeting.location = m.location.clone();
+            meeting.online = m.online.clone();
+            meeting.status = m.status.clone();
+            meeting.organizer = m.organizer.as_ref().map(render).unwrap_or_default();
+            meeting.participants = m.participants.iter().map(render).collect();
+            meeting.description = m.description.clone();
+            meeting.attachments = m
+                .attachments
+                .iter()
+                .map(|a| crate::meetings::Attachment {
+                    name: a.name.clone(),
+                    url: a.url.clone(),
+                })
+                .collect();
+            meeting.todos = merge_todos(
+                &m.todos,
+                previous.map(|o| o.todos.as_slice()).unwrap_or(&[]),
+            );
+            meeting
+        })
+        .collect();
+    meetings::sort(&mut doc.meetings);
+}
+
+/// Adds the people of an invitation that are not `me` (and not known yet).
+fn collect_participants(invite: &Invite, me: &[String], out: &mut Vec<Participant>) {
+    for p in invite.organizer.iter().chain(&invite.participants) {
+        let is_me =
+            !p.email.is_empty() && me.iter().any(|m| m.trim().eq_ignore_ascii_case(&p.email));
+        if !is_me && (!p.name.is_empty() || !p.email.is_empty()) && !out.iter().any(|x| x.same(p)) {
+            out.push(p.clone());
+        }
+    }
+}
+
 fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
     input.title = input.title.trim().to_string();
     if input.title.is_empty() {
@@ -671,6 +1119,9 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
         clean_todos(&mut link.todos)?;
     }
     clean_todos(&mut input.todos)?;
+    for meeting in input.meetings.iter_mut().flatten() {
+        clean_meeting(meeting)?;
+    }
     input
         .dates
         .retain(|d| !d.label.trim().is_empty() || !d.date.trim().is_empty());
@@ -759,6 +1210,9 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
         })
         .collect();
     doc.description = input.description.clone();
+    if let Some(meetings) = &input.meetings {
+        apply_meetings(doc, meetings);
+    }
 }
 
 /// True if `dir` has no entries (macOS `.DS_Store` files don't count).
@@ -1565,6 +2019,204 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.load("X").unwrap().dates[0].date, "2027-04-01");
+    }
+
+    #[test]
+    fn meetings_from_dropped_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let mut new = input("X", "");
+        new.people = vec![PersonDto {
+            name: "John Smith".into(),
+            email: String::new(),
+            role: "architect".into(),
+        }];
+        s.create(new).unwrap();
+        let ics = |seq: u32, day: u32| {
+            format!(
+                "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u1\r\nSEQUENCE:{seq}\r\n\
+SUMMARY:Kickoff\r\nDTSTART:202701{day:02}T090000Z\r\nDTEND:202701{day:02}T100000Z\r\n\
+ORGANIZER;CN=Me:mailto:me@example.com\r\nATTENDEE;CN=\"Doe, Jane\":mailto:jane@example.com\r\n\
+ATTENDEE;CN=John Smith:mailto:john@example.com\r\nDESCRIPTION:Agenda\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+            .into_bytes()
+        };
+        let me = vec!["ME@example.com".to_string()];
+        let utc = jiff::tz::TimeZone::UTC;
+        let (p, results) = s
+            .import_meetings(
+                "X",
+                &[
+                    ("a.ics".into(), ics(0, 5)),
+                    ("b.txt".into(), b"hello".to_vec()),
+                ],
+                &me,
+                &utc,
+                meetings::Update::All,
+                false,
+            )
+            .unwrap();
+        assert_eq!(results[0].outcome, "created");
+        assert_eq!(results[1].outcome, "error");
+        assert_eq!(p.meetings.len(), 1);
+        let m = &p.meetings[0];
+        assert_eq!(
+            (m.title.as_str(), m.date.as_str(), m.time.as_str()),
+            ("Kickoff", "2027-01-05", "09:00")
+        );
+        assert_eq!(m.participants.len(), 3);
+        // People: John got his email, Jane was added, "me" was not.
+        let people: Vec<_> = p
+            .people
+            .iter()
+            .map(|x| (x.name.as_str(), x.email.as_str(), x.role.as_str()))
+            .collect();
+        assert_eq!(
+            people,
+            vec![
+                ("John Smith", "john@example.com", "architect"),
+                ("Jane Doe", "jane@example.com", "")
+            ]
+        );
+
+        let text = std::fs::read_to_string(dir.path().join("X/project.md")).unwrap();
+        assert!(
+            text.contains("\n## Meetings\n\n- Kickoff\n  - date: 2027-01-05 09:00\n  - uid: u1\n"),
+            "{text}"
+        );
+        assert!(!dir.path().join("X/meetings").exists());
+
+        // The UI edits meetings (and their todos) with the project; the
+        // calendar ids are kept, so a later update still matches.
+        let edit_input = |p: &Project, meetings: Vec<MeetingInput>| {
+            let mut edit = input("X", "");
+            edit.people = p
+                .people
+                .iter()
+                .map(|x| PersonDto {
+                    name: x.name.clone(),
+                    email: x.email.clone(),
+                    role: x.role.clone(),
+                })
+                .collect();
+            edit.meetings = Some(meetings);
+            edit
+        };
+        let from_dto = |m: &MeetingDto| MeetingInput {
+            key: m.key.clone(),
+            title: m.title.clone(),
+            date: m.date.clone(),
+            time: m.time.clone(),
+            end: m.end.clone(),
+            participants: m.participants.clone(),
+            todos: m.todos.clone(),
+            ..Default::default()
+        };
+        let mut kickoff = from_dto(&p.meetings[0]);
+        kickoff.title = "Kickoff (edited)".into();
+        kickoff.todos = vec![TodoDto {
+            text: "Send notes".into(),
+            ..Default::default()
+        }];
+        let scratch = MeetingInput {
+            title: "Coffee with Bob".into(),
+            date: "2027-01-03".into(),
+            time: "10:00".into(),
+            participants: vec![ParticipantDto {
+                name: "Bob".into(),
+                email: String::new(),
+            }],
+            attachments: vec![AttachmentDto {
+                name: "Notes".into(),
+                url: "https://example.com/n".into(),
+            }],
+            ..Default::default()
+        };
+        let p = s
+            .update("X", edit_input(&p, vec![scratch, kickoff]))
+            .unwrap();
+        let titles: Vec<_> = p.meetings.iter().map(|m| m.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["Kickoff (edited)", "Coffee with Bob"],
+            "newest first"
+        );
+        assert!(p.meetings[1].key.starts_with("medusa-"));
+        assert_eq!(p.meetings[0].todos[0].text, "Send notes");
+
+        // A dry run reports the update (worth asking: the title differs) and
+        // changes nothing.
+        let before = std::fs::read_to_string(dir.path().join("X/project.md")).unwrap();
+        let (_, results) = s
+            .import_meetings(
+                "X",
+                &[("a.ics".into(), ics(1, 6))],
+                &me,
+                &utc,
+                meetings::Update::All,
+                true,
+            )
+            .unwrap();
+        assert_eq!(results[0].outcome, "updated");
+        assert!(results[0].ask);
+        assert_eq!(results[0].previous_when, "2027-01-05 09:00");
+        assert_eq!(results[0].when, "2027-01-06 09:00");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("X/project.md")).unwrap(),
+            before
+        );
+
+        let (p, results) = s
+            .import_meetings(
+                "X",
+                &[("a.ics".into(), ics(1, 6))],
+                &me,
+                &utc,
+                meetings::Update::All,
+                false,
+            )
+            .unwrap();
+        assert_eq!(results[0].outcome, "updated");
+        assert_eq!(p.meetings[0].title, "Kickoff");
+        assert_eq!(p.meetings[0].date, "2027-01-06");
+        assert_eq!(p.meetings[0].todos[0].text, "Send notes");
+        let (_, results) = s
+            .import_meetings(
+                "X",
+                &[("a.ics".into(), ics(0, 5))],
+                &me,
+                &utc,
+                meetings::Update::All,
+                false,
+            )
+            .unwrap();
+        assert_eq!(results[0].outcome, "older");
+
+        // Files: attached to a meeting, deleted with it.
+        let key = p.meetings[0].key.clone();
+        let p = s
+            .attach_files("X", &key, &[("Plan.pdf".into(), b"%PDF".to_vec())])
+            .unwrap();
+        assert_eq!(p.meetings[0].attachments[0].name, "Plan.pdf");
+        assert!(s.meeting_attachment("X", "Plan.pdf").unwrap().is_file());
+        assert!(s.meeting_attachment("X", "../project.md").is_err());
+        let rest: Vec<MeetingInput> = p.meetings[1..].iter().map(from_dto).collect();
+        let p = s.update("X", edit_input(&p, rest)).unwrap();
+        assert_eq!(p.meetings.len(), 1);
+        assert!(!dir.path().join("X/attachments").exists());
+
+        // Saves without meetings (older UIs) keep them.
+        let p = s.update("X", input("X", "")).unwrap();
+        assert_eq!(p.meetings.len(), 1);
+
+        // Invalid meetings are rejected.
+        let mut bad = input("X", "");
+        bad.meetings = Some(vec![MeetingInput {
+            title: "T".into(),
+            date: "soon".into(),
+            ..Default::default()
+        }]);
+        assert!(s.update("X", bad).is_err());
     }
 
     #[test]

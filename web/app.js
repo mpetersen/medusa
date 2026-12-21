@@ -69,18 +69,84 @@ function jiraKey(url) {
   return m ? m[1].toUpperCase() : "";
 }
 
+/** A clickable email address (opens the mail program). */
+function mailLink(email, text = email, cls) {
+  return h("a", { href: `mailto:${email}`, class: cls, title: `Write to ${email}` }, text);
+}
+
+/**
+ * A modal dialog with a message and buttons. Resolves to the `value` of the
+ * chosen button, or null (Esc, backdrop, Cancel).
+ * choices: [{ label, value, primary }]
+ */
+function choose({ title, body, choices }) {
+  return new Promise((resolve) => {
+    let result = null;
+    const dialog = h(
+      "dialog",
+      { class: "dialog" },
+      h(
+        "div",
+        { class: "form" },
+        h("h2", {}, title),
+        body,
+        h(
+          "div",
+          { class: "actions end" },
+          h("button", { type: "button", class: "button", onclick: () => dialog.close() }, "Cancel"),
+          choices.map((c) =>
+            h(
+              "button",
+              {
+                type: "button",
+                class: `button ${c.primary ? "primary" : ""}`,
+                onclick: () => {
+                  result = c.value;
+                  dialog.close();
+                },
+              },
+              c.label,
+            ),
+          ),
+        ),
+      ),
+    );
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(result);
+    });
+    dialog.addEventListener("click", (e) => {
+      if (e.target === dialog) dialog.close(); // backdrop
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    dialog.querySelector(".button.primary")?.focus();
+  });
+}
+
+/** A long URL (e.g. Outlook safe links) shortened for display. */
+function shortUrl(url) {
+  return url.length > 60 ? `${url.slice(0, 57)}…` : url;
+}
+
 function externalLink(url, text, cls) {
   if (!isSafeUrl(url)) return h("span", {}, text);
   return h("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: cls }, text);
 }
 
 /** Renders a small, safe subset of Markdown into DOM nodes. */
-function renderMarkdown(text) {
+/**
+ * A small Markdown subset. `breaks`: single line breaks are kept (as in
+ * Obsidian and in texts from Outlook).
+ */
+function renderMarkdown(text, { breaks = false } = {}) {
   const root = h("div", { class: "markdown" });
   let list = null;
   let para = [];
   const flush = () => {
-    if (para.length) root.append(h("p", {}, inline(para.join(" "))));
+    if (para.length) {
+      root.append(h("p", {}, breaks ? para.flatMap((line, i) => (i ? [h("br"), inline(line)] : [inline(line)])) : inline(para.join(" "))));
+    }
     para = [];
   };
   for (const raw of text.split("\n")) {
@@ -113,7 +179,7 @@ function renderMarkdown(text) {
 
 function inline(text) {
   const nodes = [];
-  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\[([^\]]+)\]\(([^)\s]+)\))|(\[\[([^\]]+)\]\])|(https?:\/\/[^\s<>()]+)/g;
+  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\[([^\]]+)\]\(([^)\s]+)\))|(\[\[([^\]]+)\]\])|(https?:\/\/[^\s<>()]+)|(<(https?:\/\/[^\s<>]+)>)|(<([^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)>)/g;
   let last = 0;
   let m;
   while ((m = re.exec(text))) {
@@ -123,6 +189,8 @@ function inline(text) {
     else if (m[3]) nodes.push(externalLink(m[5], m[4]));
     else if (m[6]) nodes.push(h("span", { class: "wikilink" }, m[7].split("|").pop()));
     else if (m[8]) nodes.push(externalLink(m[8], m[8]));
+    else if (m[9]) nodes.push(externalLink(m[10], shortUrl(m[10])));
+    else if (m[11]) nodes.push(mailLink(m[12]));
     last = re.lastIndex;
   }
   if (last < text.length) nodes.push(text.slice(last));
@@ -329,9 +397,11 @@ function todayIso() {
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
 }
 
-/** Open todos of a project (its own and its links'), with overdue and due-soon ones. */
+/** Open todos of a project (its own, its links' and its meetings'), with overdue and due-soon ones. */
 function todoStats(p) {
-  const open = [p.todos || [], ...p.links.map((l) => l.todos || [])].flat().filter((t) => !t.done);
+  const open = [p.todos || [], ...p.links.map((l) => l.todos || []), ...(p.meetings || []).map((m) => m.todos || [])]
+    .flat()
+    .filter((t) => !t.done);
   const overdue = open.filter((t) => t.due && daysUntil(t.due) < 0);
   const soon = open.filter((t) => t.due && dateTone(t.due) === "soon");
   const rest = open.filter((t) => !overdue.includes(t) && !soon.includes(t));
@@ -431,7 +501,27 @@ function setView(nav, ...nodes) {
   app().replaceChildren(...nodes);
 }
 
+// Files dragged onto the window: the project page takes them (meetings);
+// elsewhere they are ignored instead of being opened by the browser.
+const hasFiles = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+window.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = state.fileDrop ? "copy" : "none";
+  if (!state.fileDrop) return;
+  document.body.classList.add("dragging-files");
+  clearTimeout(state.fileDragTimer);
+  state.fileDragTimer = setTimeout(() => document.body.classList.remove("dragging-files"), 200);
+});
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  document.body.classList.remove("dragging-files");
+  if (state.fileDrop) state.fileDrop([...e.dataTransfer.files], e.target);
+});
+
 async function route() {
+  state.fileDrop = null;
   const hash = location.hash.replace(/^#/, "") || "/";
   const [path, query] = hash.split("?");
   const params = new URLSearchParams(query || "");
@@ -894,6 +984,21 @@ async function viewProject(id) {
       })),
       people: p.people.map(({ name, email, role }) => ({ name, email, role })),
       dates: p.dates.map(({ label, date }) => ({ label, date })),
+      meetings: p.meetings.map((m) => ({
+        key: m.key || "",
+        title: m.title,
+        date: m.date,
+        time: m.time || "",
+        end: m.end || "",
+        location: m.location || "",
+        online: m.online || "",
+        status: m.status || "",
+        organizer: m.organizer || null,
+        participants: (m.participants || []).map(({ name, email }) => ({ name, email })),
+        description: m.description || "",
+        attachments: (m.attachments || []).map(({ name, url }) => ({ name, url })),
+        todos: m.todos.map(({ text, done, due, created, completed, slack }) => ({ text, done, due, created, completed, slack })),
+      })),
       // Lets the server keep todos it added (Slack) after this data was loaded.
       loaded_at: p.loaded_at || 0,
     };
@@ -979,7 +1084,7 @@ async function viewProject(id) {
         // opening its own form) may already have detached the target.
         const path = e.composedPath();
         const inside = path.slice(0, path.indexOf(wrap));
-        const interactive = inside.some((n) => n instanceof Element && n.matches("a, button, select, input, textarea, .todos, .drag-handle"));
+        const interactive = inside.some((n) => n instanceof Element && n.matches("a, button, select, input, textarea, summary, .todos, .drag-handle"));
         if (!wrap.classList.contains("editing") && !interactive) wrap.open();
       });
       wrap.addEventListener("keydown", (e) => {
@@ -1206,20 +1311,30 @@ async function viewProject(id) {
 
   /**
    * A list of items where each row is edited in place.
-   * opts: key (field of p), noun (for button labels), cls, empty, add, blank(), view(item),
+   * opts: key (field of p) or items: { get() -> array, set(array) } (any owner,
+   *       e.g. the participants of a meeting), noun (for button labels), cls, empty, add, blank(), view(item),
    *       editor(draft) -> { fields, read() }, isEmpty(value), validate(value) -> error | null,
    *       actions(item, row) (optional): extra buttons shown before edit/remove;
    *       `row()` returns the row element (not available while the view is first
    *       rendered, so only call it from event handlers),
    *       sortable (default true): rows can be reordered by drag and drop,
+ *       committed(value) (optional): called after an edited or new item was stored,
+ *       removed(item) (optional): called after an item was removed (before saving),
+ *       confirmRemove(item) (optional): false keeps the item,
    *       groups (optional): { of(item) -> key, label(key), order: [key] } shows items
    *       grouped under headings (display only; the stored order is kept)
    */
   function editableList(opts) {
+    const items = opts.items || {
+      get: () => p[opts.key],
+      set: (v) => {
+        p[opts.key] = v;
+      },
+    };
     const ul = h("ul", { class: `item-list ${opts.cls}` });
     const emptyRow = h("li", { class: "empty-row" }, opts.empty);
     const refreshEmpty = () => {
-      if (p[opts.key].length || ul.querySelector(".editing")) emptyRow.remove();
+      if (items.get().length || ul.querySelector(".editing")) emptyRow.remove();
       else if (!emptyRow.isConnected) ul.append(emptyRow);
     };
 
@@ -1259,7 +1374,9 @@ async function viewProject(id) {
                         "aria-label": `Remove ${opts.noun}`,
                         onmousedown: (e) => e.preventDefault(),
                         onclick: () => {
-                          p[opts.key] = p[opts.key].filter((x) => x !== current);
+                          if (opts.confirmRemove && !opts.confirmRemove(current)) return;
+                          items.set(items.get().filter((x) => x !== current));
+                          opts.removed?.(current);
                           li.remove();
                           save();
                           refreshEmpty();
@@ -1292,8 +1409,9 @@ async function viewProject(id) {
               }
               const changed = !current || Object.keys(value).some((k) => value[k] !== current[k]);
               if (changed) {
-                p[opts.key] = current ? p[opts.key].map((x) => (x === current ? value : x)) : [...p[opts.key], value];
+                items.set(current ? items.get().map((x) => (x === current ? value : x)) : [...items.get(), value]);
                 current = value;
+                opts.committed?.(value);
                 save();
               }
               close();
@@ -1313,7 +1431,7 @@ async function viewProject(id) {
         const i = order.indexOf(of(item));
         return i < 0 ? order.length : i;
       };
-      const sorted = p[opts.key].map((item, i) => [item, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]);
+      const sorted = items.get().map((item, i) => [item, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]);
       let last;
       for (const [item] of sorted) {
         if (of(item) !== last) {
@@ -1323,7 +1441,7 @@ async function viewProject(id) {
         ul.append(row(item));
       }
     } else {
-      for (const item of p[opts.key]) ul.append(row(item));
+      for (const item of items.get()) ul.append(row(item));
     }
     refreshEmpty();
     if (!readOnly && opts.sortable !== false) {
@@ -1331,9 +1449,9 @@ async function viewProject(id) {
         // Links stay grouped by kind: they are reordered within their group.
         canSwap: (a, b) => !opts.groups || opts.groups.of(a) === opts.groups.of(b),
         moved: (item, target, after) => {
-          const items = p[opts.key].filter((x) => x !== item);
-          items.splice(items.indexOf(target) + (after ? 1 : 0), 0, item);
-          p[opts.key] = items;
+          const list = items.get().filter((x) => x !== item);
+          list.splice(list.indexOf(target) + (after ? 1 : 0), 0, item);
+          items.set(list);
           save();
         },
       });
@@ -1880,27 +1998,45 @@ async function viewProject(id) {
     return list;
   }
 
-  function peopleField() {
+  /**
+   * A list of people (avatar, name, email; optionally a role), edited in
+   * place like every list: add, edit, remove, reorder. Name and email are
+   * completed from the people directory. Used for the project's people and
+   * for the participants of a meeting.
+   * opts: items { get, set }, withRole, noun, cls, empty, add,
+   *       badges(person) -> nodes (optional, e.g. "organizer"),
+   *       committed(person), removed(person) (optional)
+   */
+  function personList(opts) {
+    const { withRole = false } = opts;
     return editableList({
-      key: "people",
-      noun: "person",
-      cls: "people",
-      empty: "No people yet.",
-      add: "+ Add person",
-      blank: () => ({ name: "", email: "", role: "" }),
+      items: opts.items,
+      noun: opts.noun || "person",
+      cls: `people ${opts.cls || ""}`,
+      empty: opts.empty || "No people yet.",
+      add: opts.add || "+ Add person",
+      blank: () => (withRole ? { name: "", email: "", role: "" } : { name: "", email: "" }),
       view: (x) => [
         h("span", { class: "avatar", "aria-hidden": "true" }, initials(x.name || x.email)),
         h(
           "span",
           { class: "item-main" },
           h("span", { class: "item-title" }, x.name || x.email),
-          x.email ? h("a", { class: "item-sub", href: `mailto:${x.email}` }, x.email) : null,
+          x.email ? mailLink(x.email, x.email, "item-sub") : null,
         ),
-        x.role ? h("span", { class: "badge role" }, x.role) : null,
+        opts.badges ? opts.badges(x) : null,
+        withRole && x.role ? h("span", { class: "badge role" }, x.role) : null,
       ],
       editor: (d) => {
         const name = h("input", { type: "text", value: d.name, placeholder: "Start typing a name or email", autocomplete: "off" });
         const email = h("input", { type: "email", value: d.email, placeholder: "name@example.com", autocomplete: "off" });
+        if (!withRole) {
+          const suggestions = peopleSuggestions(name, email, email);
+          return {
+            fields: [field("Name", name), suggestions, field("Email", email)],
+            read: () => ({ name: name.value.trim(), email: email.value.trim() }),
+          };
+        }
         const roleOptions = [...new Set([...st.roles, ...(d.role ? [d.role] : [])])];
         const role = h(
           "select",
@@ -1914,9 +2050,460 @@ async function viewProject(id) {
           read: () => ({ name: name.value.trim(), email: email.value.trim(), role: role.value }),
         };
       },
+      committed: opts.committed,
+      removed: opts.removed,
       isEmpty: (v) => !v.name && !v.email,
       validate: () => null,
     });
+  }
+
+  function peopleField() {
+    return personList({
+      items: {
+        get: () => p.people,
+        set: (v) => {
+          p.people = v;
+        },
+      },
+      withRole: true,
+      empty: "No people yet.",
+      add: "+ Add person",
+    });
+  }
+
+  // --- Meetings ----------------------------------------------------------------
+
+  const myEmails = new Set((st.my_emails || []).map((e) => e.toLowerCase()));
+
+  /** "Thu, Dec 17, 2026 · 14:00–15:00" */
+  function meetingWhen(m) {
+    const [y, mo, d] = m.date.split("-").map(Number);
+    const day = y && mo && d ? new Date(y, mo - 1, d).toLocaleDateString(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric" }) : m.date;
+    const otherDay = /^\d{4}-\d{2}-\d{2}/.test(m.end);
+    let time = m.time || "all day";
+    if (m.end && !otherDay) time += `–${m.end}`;
+    if (otherDay) time += ` – ${formatDate(m.end.slice(0, 10))}${m.end.length > 10 ? ` ${m.end.slice(11)}` : ""}`;
+    return `${day} · ${time}`;
+  }
+
+  const attachmentHref = (a) => a.url || `/api/project/meetings/attachment?id=${enc(currentId)}&name=${enc(a.name)}`;
+  const samePerson = (a, b) => (a.email && b.email ? a.email.toLowerCase() === b.email.toLowerCase() : !!a.name && a.name === b.name);
+  const isMe = (x) => !!x.email && myEmails.has(x.email.toLowerCase());
+
+  /** "Thu, Dec 17, 2026 14:00" for `YYYY-MM-DD HH:MM`. */
+  function formatWhen(when) {
+    if (!when) return "";
+    const [date, time] = when.split(" ");
+    const [y, mo, d] = date.split("-").map(Number);
+    const day = y && mo && d ? new Date(y, mo - 1, d).toLocaleDateString(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric" }) : date;
+    return time ? `${day} ${time}` : day;
+  }
+
+  function meetingView(m) {
+    const cancelled = m.status === "cancelled";
+    return [
+      h("span", { class: `date-dot ${cancelled ? "past" : dateTone(m.date)}`, "aria-hidden": "true" }),
+      h(
+        "span",
+        { class: `item-main ${cancelled ? "cancelled" : ""}` },
+        h(
+          "span",
+          { class: "item-title-row" },
+          h("span", { class: "item-title meeting-title" }, m.title),
+          cancelled ? h("span", { class: "badge cancelled" }, "cancelled") : null,
+        ),
+        h(
+          "span",
+          { class: "item-sub meeting-when" },
+          meetingWhen(m),
+          h("span", { class: "faint" }, ` · ${relativeDate(m.date)}`),
+          m.location && m.location !== m.online ? ` · ${m.location}` : "",
+        ),
+        m.online ? h("div", { class: "link-info" }, externalLink(m.online, "Join online", "join-link")) : null,
+        m.attachments.length
+          ? h(
+              "div",
+              { class: "meeting-attachments" },
+              m.attachments.map((a) =>
+                h("a", { href: attachmentHref(a), target: "_blank", rel: "noopener noreferrer", class: "attachment", title: a.url || a.name }, `📎 ${a.name}`),
+              ),
+            )
+          : null,
+        m.description
+          ? h(
+              "details",
+              { class: "meeting-description" },
+              h("summary", {}, "Description"),
+              h("div", { class: "link-description" }, renderMarkdown(m.description, { breaks: true })),
+            )
+          : null,
+      ),
+      participantsField(m),
+      todoList(m),
+    ];
+  }
+
+  /** The participants of a meeting: the same list as the project's people, without roles. */
+  function participantsField(m) {
+    const wrap = h("div", { class: "participants reveal-scope" });
+    // The list handles its own clicks; they must not open the meeting's form.
+    wrap.addEventListener("click", (e) => e.stopPropagation());
+    wrap.addEventListener("keydown", (e) => e.stopPropagation());
+    const [list, addButton] = personList({
+      items: {
+        get: () => m.participants,
+        // The same objects: rows find their item by identity.
+        set: (v) => {
+          m.participants = v;
+        },
+      },
+      noun: "participant",
+      cls: "participant-list",
+      empty: "No participants.",
+      add: "+ Add participant",
+      badges: (x) => [
+        m.organizer && samePerson(x, m.organizer) ? h("span", { class: "badge role" }, "organizer") : null,
+        isMe(x) ? h("span", { class: "badge role" }, "you") : null,
+      ],
+      committed: () => addParticipantsToPeople(m),
+      removed: (x) => {
+        if (m.organizer && samePerson(x, m.organizer)) m.organizer = null;
+      },
+    });
+    wrap.append(h("div", { class: "participants-title" }, `Participants (${m.participants.length})`), list, addButton);
+    return wrap;
+  }
+
+  /** Adds participants of a meeting that are not among the project's people (except you). */
+  function addParticipantsToPeople(m) {
+    const known = (x) => p.people.some((q) => samePerson(q, x) || (!!x.name && q.name === x.name && (!q.email || !x.email)));
+    const fresh = m.participants.filter((x) => !isMe(x) && !known(x));
+    if (fresh.length) p.people = [...p.people, ...fresh.map((x) => ({ name: x.name, email: x.email, role: "" }))];
+  }
+
+  function meetingEditor(d) {
+    const title = h("input", { type: "text", value: d.title, placeholder: "e.g. Kickoff" });
+    const date = h("input", { type: "date", value: d.date });
+    const time = h("input", { type: "time", value: d.time || "" });
+    const sameDayEnd = /^\d{2}:\d{2}$/.test(d.end || "");
+    const end = h("input", { type: "time", value: sameDayEnd ? d.end : "" });
+    const location = h("input", { type: "text", value: d.location || "", placeholder: "Optional" });
+    const online = h("input", { type: "url", value: d.online || "", placeholder: "Optional, e.g. a Teams link" });
+    const cancelled = h("input", { type: "checkbox", checked: d.status === "cancelled" });
+    const description = autosize(h("textarea", { rows: 5, class: "link-description-input", placeholder: `Optional, Markdown. ${hintKeys}+Enter saves.` }));
+    description.value = d.description || "";
+    // Attachments: existing ones can be removed; links can be added.
+    let attachments = [...(d.attachments || [])];
+    const attachmentList = h("ul", { class: "attachment-edit" });
+    const renderAttachments = () =>
+      attachmentList.replaceChildren(
+        ...attachments.map((a) =>
+          h(
+            "li",
+            {},
+            h("span", { class: "attachment-name", title: a.url || a.name }, `📎 ${a.name}`),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "icon-button remove",
+                title: a.url ? "Remove link" : "Remove file (it is deleted when saved)",
+                "aria-label": "Remove attachment",
+                onclick: () => {
+                  attachments = attachments.filter((x) => x !== a);
+                  renderAttachments();
+                },
+              },
+              "✕",
+            ),
+          ),
+        ),
+      );
+    renderAttachments();
+    const links = autosize(h("textarea", { rows: 1, placeholder: "Add links, one per line: Title https://…" }));
+    return {
+      fields: [
+        field("Title", title),
+        h("div", { class: "field-row" }, field("Date", date), field("Start", time), field("End", end)),
+        h("div", { class: "field-row" }, field("Location", location), field("Online link", online)),
+        h("label", { class: "checkbox meeting-cancelled" }, cancelled, h("span", {}, " Cancelled")),
+        field("Description", description),
+        h(
+          "div",
+          { class: "field" },
+          h("span", {}, "Attachments"),
+          attachmentList,
+          links,
+          h("small", { class: "muted" }, "Files: drop them on the meeting, or use 📎."),
+        ),
+      ],
+      read: () => {
+        const added = links.value
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => {
+            const m = l.match(/^(.*?)\s*(https?:\/\/\S+)$/);
+            // Without a URL: rejected by validate().
+            return m ? { name: m[1] || m[2], url: m[2] } : { name: l, url: l };
+          });
+        return {
+          key: d.key || "",
+          title: title.value.replace(/\s+/g, " ").trim(),
+          date: date.value,
+          time: time.value,
+          // An end on another day (from Outlook) is kept unless a time is entered.
+          end: end.value || (sameDayEnd ? "" : d.end || ""),
+          location: location.value.trim(),
+          online: online.value.trim(),
+          status: cancelled.checked ? "cancelled" : "",
+          organizer: d.organizer || null,
+          participants: d.participants || [],
+          description: description.value.trim(),
+          attachments: [...attachments, ...added],
+          todos: d.todos || [],
+        };
+      },
+    };
+  }
+
+  function meetingsField() {
+    return editableList({
+      key: "meetings",
+      noun: "meeting",
+      cls: "meetings",
+      sortable: false, // always newest first (sorted by the server)
+      empty: "No meetings yet.",
+      add: "+ Add meeting",
+      blank: () => ({
+        key: "",
+        title: "",
+        date: todayIso(),
+        time: "",
+        end: "",
+        location: "",
+        online: "",
+        status: "",
+        organizer: null,
+        participants: [],
+        description: "",
+        attachments: [],
+        todos: [],
+      }),
+      view: meetingView,
+      actions: (m, row) =>
+        m.key && !readOnly
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "icon-button edit",
+                title: "Attach files",
+                "aria-label": "Attach files",
+                onmousedown: (e) => e.preventDefault(),
+                onclick: () => {
+                  const picker = h("input", { type: "file", multiple: true });
+                  picker.addEventListener("change", () => attachFiles(row().sortItem || m, [...picker.files]));
+                  picker.click();
+                },
+              },
+              "📎",
+            )
+          : null,
+      editor: meetingEditor,
+      committed: addParticipantsToPeople,
+      confirmRemove: (m) => {
+        const files = m.attachments.filter((a) => !a.url).length;
+        const extra = files ? ` Its ${files} attached file${files === 1 ? " is" : "s are"} deleted as well.` : "";
+        return confirm(`Delete the meeting "${m.title}" (${formatDate(m.date)}) and its todos?${extra}`);
+      },
+      isEmpty: (v) => !v.title && !v.description && !v.participants.length && !v.todos.length,
+      validate: (v) =>
+        !v.title
+          ? "A meeting needs a title"
+          : !v.date
+            ? "A meeting needs a date"
+            : v.online && !/^https?:\/\//i.test(v.online)
+              ? "The online link must start with https://"
+              : v.attachments.some((a) => a.url && !/^https?:\/\//i.test(a.url))
+                ? "Links must start with https://"
+                : null,
+    });
+  }
+
+  /** Attaches files to a saved meeting. */
+  async function attachFiles(m, files) {
+    if (readOnly || !files.length) return;
+    if (!m.key) return toast("Save the meeting first", "error");
+    let payload;
+    try {
+      payload = await Promise.all(files.map(async (f) => ({ name: f.name, data: await fileBase64(f) })));
+    } catch (e) {
+      return toast(e.message, "error");
+    }
+    inflight++;
+    saveState.textContent = "Attaching…";
+    saveState.className = "save-state busy";
+    chain = chain.then(async () => {
+      try {
+        pending = await api("POST", `/api/project/meetings/attach?id=${enc(currentId)}&key=${enc(m.key)}`, { files: payload });
+        saveState.textContent = "Saved";
+        saveState.className = "save-state done";
+        toast(`${files.length} file${files.length === 1 ? "" : "s"} attached to "${m.title}"`);
+      } catch (e) {
+        saveState.textContent = "";
+        toast(e.message, "error");
+      } finally {
+        inflight--;
+        settle();
+      }
+    });
+  }
+
+  const fileBase64 = (file) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
+      reader.onerror = () => reject(new Error(`${file.name} could not be read`));
+      reader.readAsDataURL(file);
+    });
+
+  /** What dropping files did, as one message. */
+  function importReport(results) {
+    const label = (r) => (r.title ? `"${r.title}"${r.date ? ` (${formatDate(r.date)})` : ""}` : r.source);
+    const text = {
+      created: (r) => `Added ${label(r)}`,
+      updated: (r) => `Updated ${label(r)}`,
+      unchanged: (r) => `${label(r)} is up to date`,
+      older: (r) => `${label(r)}: the saved meeting is newer, the dropped invitation was ignored`,
+      error: (r) => r.message || `${r.source} could not be read`,
+    };
+    const lines = results.map((r) => (text[r.outcome] || ((x) => `${label(x)}: ${x.outcome}`))(r));
+    const failed = results.some((r) => r.outcome === "error" || r.outcome === "older");
+    toast(lines.join(" · ") || "Nothing found", failed ? "error" : "info");
+  }
+
+  /**
+   * Dropped files: invitations (.ics, .eml) create or update meetings; other
+   * files are attached to the meeting they were dropped on.
+   */
+  function dropFiles(files, target) {
+    if (readOnly) return;
+    const isInvite = (f) => /\.(ics|eml|vcs)$/i.test(f.name);
+    const others = files.filter((f) => !isInvite(f));
+    if (others.length) {
+      const row = target instanceof Element ? target.closest(".meetings > li.item") : null;
+      if (row?.sortItem?.key) attachFiles(row.sortItem, others);
+      else toast("Drop files on a saved meeting to attach them; Outlook meetings are .ics or .eml files", "error");
+    }
+    importFiles(files.filter(isInvite));
+  }
+
+  /** Creates or updates meetings from dropped or chosen files. */
+  async function importFiles(files) {
+    if (readOnly || !files.length) return;
+    let payload;
+    try {
+      payload = await Promise.all(files.map(async (f) => ({ name: f.name, data: await fileBase64(f) })));
+    } catch (e) {
+      return toast(e.message, "error");
+    }
+    // First a dry run: meetings that exist already may only get their new
+    // date and time, or everything from the invitation. Ask if that differs.
+    let update = "all";
+    try {
+      await chain;
+      const preview = await api("POST", `/api/project/meetings?id=${enc(currentId)}`, { files: payload, dry_run: true });
+      const asks = preview.results.filter((r) => r.ask);
+      if (asks.length) {
+        update = await choose({
+          title: asks.length === 1 ? "Update the meeting?" : `Update ${asks.length} meetings?`,
+          body: [
+            h("p", {}, asks.length === 1 ? "This meeting is already in the project:" : "These meetings are already in the project:"),
+            h(
+              "ul",
+              { class: "update-list" },
+              asks.map((r) =>
+                h(
+                  "li",
+                  {},
+                  h("strong", {}, r.title || r.source),
+                  h(
+                    "span",
+                    { class: "muted small" },
+                    r.previous_when === r.when ? ` · ${formatWhen(r.when)}` : ` · ${formatWhen(r.previous_when)} → ${formatWhen(r.when)}`,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "p",
+              { class: "muted small" },
+              "Date and time only keeps your title, location, participants, description and attachments. All information replaces them with the invitation's. Todos are kept either way.",
+            ),
+          ],
+          choices: [
+            { label: "Date and time only", value: "schedule" },
+            { label: "All information", value: "all", primary: true },
+          ],
+        });
+        if (!update) return;
+      }
+    } catch (e) {
+      return toast(e.message, "error");
+    }
+    inflight++;
+    saveState.textContent = "Reading meetings…";
+    saveState.className = "save-state busy";
+    chain = chain.then(async () => {
+      try {
+        const r = await api("POST", `/api/project/meetings?id=${enc(currentId)}`, { files: payload, update });
+        pending = r.project;
+        saveState.textContent = "Saved";
+        saveState.className = "save-state done";
+        importReport(r.results);
+      } catch (e) {
+        saveState.textContent = "";
+        toast(e.message, "error");
+      } finally {
+        inflight--;
+        settle();
+      }
+    });
+  }
+
+  function meetingsPanel() {
+    const picker = h("input", {
+      type: "file",
+      multiple: true,
+      accept: ".ics,.eml,.vcs,text/calendar,message/rfc822",
+      class: "hidden",
+      onchange: () => {
+        importFiles([...picker.files]);
+        picker.value = "";
+      },
+    });
+    return h(
+      "section",
+      { class: "panel reveal-scope meetings-panel" },
+      h("h2", { class: "panel-title" }, "Meetings"),
+      ...meetingsField(),
+      readOnly
+        ? null
+        : [
+            picker,
+            h(
+              "p",
+              { class: "drop-hint small muted" },
+              "Drop meetings from Outlook here (",
+              h("code", {}, ".ics"),
+              " files or invitation e-mails, ",
+              h("code", {}, ".eml"),
+              "); dropping a meeting again updates it. Other files dropped on a meeting are attached to it. ",
+              h("button", { type: "button", class: "link-button inline", onclick: () => picker.click() }, "Import files…"),
+            ),
+          ],
+    );
   }
 
   function datesField() {
@@ -2018,6 +2605,7 @@ async function viewProject(id) {
             panel("Description", descriptionField()),
             panel("Todos", projectTodosField()),
             panel("Links", ...linksField()),
+            meetingsPanel(),
           ),
           h("div", { class: "column" }, panel("Dates", ...datesField()), panel("People", ...peopleField())),
         ),
@@ -2026,6 +2614,8 @@ async function viewProject(id) {
     );
     fetchUnfetchedLinks();
   }
+
+  if (!readOnly) state.fileDrop = dropFiles;
 
   // Links that were never fetched (e.g. just added) are fetched right away,
   // once per page: JIRA links, and wiki links without title or authors.
@@ -2053,7 +2643,9 @@ async function viewProject(id) {
   // Todos that Medusa adds in the background (e.g. from Slack) show up
   // without reloading: check every minute while the page is open and idle.
   const todoSignature = (proj) =>
-    [...(proj.todos || []), ...proj.links.flatMap((l) => l.todos || [])].map((t) => `${t.slack || ""}|${t.text}`).join("\n");
+    [...(proj.todos || []), ...proj.links.flatMap((l) => l.todos || []), ...(proj.meetings || []).flatMap((m) => m.todos || [])]
+      .map((t) => `${t.slack || ""}|${t.text}`)
+      .join("\n") + `\n${(proj.meetings || []).map((m) => m.key).join("\n")}`;
   const live = setInterval(async () => {
     if (location.hash !== projectHref(currentId)) return clearInterval(live);
     if (openEditors || inflight || pending || document.hidden) return;
@@ -2168,6 +2760,8 @@ async function viewSettings() {
   roles.value = config.roles.available.join("\n");
   const dateLabels = autosize(h("textarea", { rows: 3 }));
   dateLabels.value = (config.dates?.labels || []).join("\n");
+  const myEmails = autosize(h("textarea", { rows: 2, placeholder: "you@example.com" }));
+  myEmails.value = (config.meetings?.my_emails || []).join("\n");
   const port = h("input", { type: "number", min: 1024, max: 65535, value: config.port });
   const autostart = h("input", { type: "checkbox", checked: config.autostart, disabled: !st.autostart_supported });
   const jiraUrl = h("input", { type: "url", value: config.jira.base_url, placeholder: "https://acme.atlassian.net" });
@@ -2287,6 +2881,7 @@ async function viewSettings() {
     next.storage.archive_folder = archive.value;
     next.roles.available = lines(roles);
     next.dates = { ...(next.dates || {}), labels: lines(dateLabels) };
+    next.meetings = { ...(next.meetings || {}), my_emails: lines(myEmails) };
     next.port = Number(port.value);
     next.autostart = autostart.checked;
     next.jira = {
@@ -2463,6 +3058,13 @@ async function viewSettings() {
       h("h2", { class: "panel-title" }, "Projects"),
       h("label", {}, "Roles", roles, h("small", {}, "One per line. Offered when adding people to a project.")),
       h("label", {}, "Date labels", dateLabels, h("small", {}, "One per line, e.g. testing, stage, production. Suggested when adding dates; any other label works too.")),
+      h(
+        "label",
+        {},
+        "Your email addresses",
+        myEmails,
+        h("small", {}, "One per line. When you drop a meeting on a project, its participants are added to the project's people — except you. Your JIRA and wiki emails count as well."),
+      ),
     ),
     h(
       "section",

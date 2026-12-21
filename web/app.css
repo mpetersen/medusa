@@ -517,6 +517,40 @@ a.item-sub:hover { color: var(--accent-text); }
 
 /* --- JIRA ------------------------------------------------------------------------- */
 
+/* Meetings: newest first, with participants, attachments and todos */
+.meetings > .item { flex-wrap: wrap; align-items: flex-start; }
+.meetings > .item > .date-dot { margin-top: 0.45rem; }
+.meetings .todos, .meetings .participants { order: 1; flex-basis: 100%; min-width: 0; padding-left: 1.6rem; }
+.meetings .participants { cursor: default; }
+.participants-title { font-size: var(--fs-label); font-weight: 650; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); margin: 0.35rem 0 0.1rem 0.55rem; }
+.participant-list { margin-bottom: 0.1rem; }
+.participant-list .item { padding: 0.3rem 0.55rem; }
+.participant-list .avatar { width: 1.6rem; height: 1.6rem; font-size: 0.7rem; }
+.participants .add-item { font-size: var(--fs-small); }
+/* While a participant is hovered, the meeting itself does not look editable. */
+.meetings > .item.editable[tabindex]:has(.participants:hover, .todos:hover) { background: none; }
+.meetings > .item:has(.participants:hover, .todos:hover) > .edit, .meetings > .item:has(.participants:hover, .todos:hover) > .remove { opacity: 0; }
+.item-main.cancelled .meeting-title { text-decoration: line-through; color: var(--muted); }
+.attachment-edit { list-style: none; margin: 0 0 0.35rem; padding: 0; display: flex; flex-direction: column; gap: 0.1rem; }
+.attachment-edit li { display: flex; align-items: center; gap: 0.5rem; font-size: var(--fs-small); }
+.attachment-edit .attachment-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.attachment-edit .remove { width: 1.5rem; height: 1.5rem; }
+.badge.cancelled { background: var(--error); color: var(--error-text); }
+.meeting-when { white-space: normal; }
+.meeting-when .faint { color: var(--faint); }
+.person-chip.me { color: var(--muted); }
+.update-list { margin: 0; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.2rem; }
+.join-link { font-weight: 600; }
+.meeting-attachments { display: flex; flex-wrap: wrap; gap: 0.2rem 0.8rem; margin-top: 0.3rem; font-size: var(--fs-small); }
+.meeting-attachments .attachment { overflow-wrap: anywhere; }
+.meeting-description { margin-top: 0.3rem; }
+.meeting-description summary { cursor: pointer; font-size: var(--fs-small); color: var(--muted); width: fit-content; }
+.meeting-description summary:hover { color: var(--accent-text); }
+.meeting-description .link-description { margin-top: 0.35rem; }
+.drop-hint { margin: 0.5rem 0 0 0.1rem; }
+.meetings-panel { transition: background 0.15s, outline-color 0.15s; outline: 2px dashed transparent; outline-offset: -2px; }
+.dragging-files .meetings-panel { outline-color: var(--accent); background: var(--accent-soft); }
+
 .link-info { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; margin-top: 0.3rem; font-size: var(--fs-small); color: var(--muted); }
 .jira-status { font-weight: 600; padding: 0.05rem 0.5rem; border-radius: 999px; white-space: nowrap; }
 .jira-status.cat-new { background: var(--neutral-soft); color: var(--muted); }
@@ -572,10 +606,10 @@ li.drop-after { box-shadow: inset 0 -2px 0 var(--accent) !important; }
 /* --- Slack ------------------------------------------------------------------------ */
 
 .monitor-badge { color: var(--accent-text); background: var(--accent-soft); padding: 0.05rem 0.5rem; border-radius: 999px; white-space: nowrap; }
-.editor label.checkbox.monitor-field {
+.editor label.checkbox.monitor-field, .editor label.checkbox.meeting-cancelled {
   display: flex; align-items: flex-start; gap: 0.5rem; font-size: var(--fs-body); font-weight: normal; color: var(--text); cursor: pointer;
 }
-.editor label.checkbox.monitor-field input { margin-top: 0.3rem; flex: none; }
+.editor label.checkbox.monitor-field input, .editor label.checkbox.meeting-cancelled input { margin-top: 0.3rem; flex: none; }
 .slack-workspaces { list-style: none; margin: 0 0 0.75rem; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
 .slack-workspace {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem;

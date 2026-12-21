@@ -13,7 +13,7 @@ with any editor.
 > tags, links, people with roles, project dates, archiving, the web UI, settings, and
 > install / start / stop / uninstall with auto-launch; todos for projects and
 > links; JIRA, wiki and Slack data for links (Slack: todos from monitored
-> threads) and people autocomplete. Everything else is
+> threads) and people autocomplete; meetings dropped from Outlook. Everything else is
 > planned; see the [Roadmap](#roadmap).
 
 ---
@@ -106,7 +106,7 @@ The installer:
 
 On first launch, the web UI walks you through the initial setup: choosing the
 root folder (e.g. your Obsidian vault), and optionally connecting JIRA, Slack,
-your Outlook calendar, and an AI agent.
+and an AI agent.
 
 ---
 
@@ -146,7 +146,8 @@ A project is a **directory** containing a `project.md` file. Each project has:
   (the set of roles is configurable)
 - **Dates** — milestones such as testing, stage, or production (labels are
   free text; suggested labels are configurable)
-- **Meetings** — one-off or recurring, created in Medusa or organized by others
+- **Meetings** — dropped from Outlook (`.ics` or invitation e-mail), with
+  participants, description, attachments and todos
 - **Todos** — manual or derived from Slack and meetings
 - **Check-in history** — periodic status updates
 
@@ -207,11 +208,9 @@ editor are picked up while Medusa is running.
 
 ```
 Auth Migration/
-├── project.md               # metadata, description, people, todos, links
-├── meetings/                # one file per meeting series or one-off meeting
-│   ├── Weekly Sync.md
-│   ├── PM Check-in.md
-│   └── 2026-12-03 Kickoff.md
+├── project.md               # metadata, description, people, todos, links, meetings
+├── attachments/             # files attached to meetings
+│   └── Slides.pdf
 ├── checkins/
 │   └── 2026-12-15.md        # periodic check-in answers
 └── slack/
@@ -223,13 +222,15 @@ Auth Migration/
 Structured data lives in YAML front matter (readable by Obsidian's Properties
 and Dataview); free text lives in the body. People, todos and links live in
 their own sections of the body, in this order: description, `## People`,
-`## Todos`, `## Links`. They read naturally in Obsidian, and todos are
-regular Markdown tasks.
+`## Todos`, `## Links`, `## Meetings`. They read naturally in Obsidian, and
+todos are regular Markdown tasks.
 
-People are a table with the columns Name, Email and Role; other columns,
-e.g. `slack`, are kept (a `|` in a cell is written as `\|`). People in the
-front matter or in the list format of earlier versions are read and written
-as a table on the next save.
+People are a list of `Name <email>` (the email is a link in Obsidian and
+easy to copy), with the role and other properties (e.g. `slack`) nested
+below; other properties and lines are kept. Meeting participants are written
+the same way. People in the front matter, in a table
+(`| Name | Email | Role |`) or in the list format of earlier versions are
+read and written as such a list on the next save.
 
 ```markdown
 ---
@@ -251,10 +252,11 @@ Move all internal services from the legacy auth server to Okta.
 
 ## People
 
-| Name | Email | Role | slack |
-| --- | --- | --- | --- |
-| Jane Doe | jane.doe@example.com | architect | U012ABCDEF |
-| John Smith | john.smith@example.com | product-manager | |
+- Jane Doe <jane.doe@example.com>
+  - role: architect
+  - slack: U012ABCDEF
+- John Smith <john.smith@example.com>
+  - role: product-manager
 
 ## Todos
 
@@ -278,34 +280,43 @@ Move all internal services from the legacy auth server to Okta.
   - monitor: true
 ```
 
-### Meeting File Example
+### Meetings Section
 
-There is **one file per recurring meeting series** (and one per one-off
-meeting). Every occurrence is tracked individually, because in practice dates
-and times shift from week to week. Each occurrence has its own section with its
-actual time, status, notes, and action items.
+Meetings live in the `## Meetings` section of `project.md`, newest first. Each
+meeting is a list item with its properties nested below it; the calendar ids
+(`uid`, `recurrence_id`, `sequence`, `modified`) follow the date, as they
+identify the meeting when it is dropped from Outlook again. Attached files are
+stored in the project's `attachments/` folder and linked from the meeting.
 
 ```markdown
----
-title: PM Check-in
-kind: checkin            # checkin | sync | one-off | external
-cadence: weekly
-attendees:
-  roles: [product-manager]
-  people: [jane.doe@example.com]
-organizer: me            # "me" or the email of an external organizer
-calendar_uid: 040000008200E00074C5B7101A82E008...   # links to the Outlook event
----
+## Meetings
 
-## 2026-12-17 14:00 — moved from 2026-12-16 10:00
-Status: held
-
-- Discussed rollout plan for team B.
-- [ ] Send updated timeline to John 📅 2026-12-19
-
-## 2026-12-10 10:00
-Status: cancelled
+- PM Check-in
+  - date: 2026-12-17 14:00
+  - uid: 040000008200E00074C5B7101A82E008...   # Outlook's id of the meeting
+  - recurrence_id: 20261217T140000             # occurrence of a series
+  - sequence: 2                                # Outlook's update counter
+  - modified: 20261216T100000Z
+  - end: 15:00
+  - location: Room 1
+  - online: https://teams.microsoft.com/l/meetup-join/...
+  - organizer: Jane Doe <jane.doe@example.com>
+  - participants:
+    - Jane Doe <jane.doe@example.com>
+    - John Smith <john.smith@example.com>
+  - description:
+    Agenda: rollout plan for team B.
+  - attachments:
+    - [Slides.pdf](attachments/Slides.pdf)
+    - [Spec](https://wiki.example.com/spec)
+  - todos:
+    - [ ] Send updated timeline to John (created: 2026-12-17, due: 2026-12-19)
 ```
+
+`date` is `YYYY-MM-DD HH:MM` (just the date for an all-day meeting); `end` is
+`HH:MM`, or a date (and time) on another day. A cancelled meeting gets
+`- status: cancelled`. Meetings created in Medusa get a generated `uid`.
+Unknown properties are kept.
 
 ### Todo Format
 
@@ -537,49 +548,26 @@ supported.
 
 ### Calendar (Outlook)
 
-Coordinating meetings is one of the main pain points Medusa addresses. The first
-version deliberately **avoids a Microsoft Graph / M365 integration** (and with
-it Entra ID app registration and Okta-backed OAuth). Instead, it relies on
-standard calendar mechanisms:
+Meetings are managed in Outlook, not in Medusa. Medusa **avoids a Microsoft
+Graph / M365 integration** (and with it Entra ID app registration and
+Okta-backed OAuth), and it cannot receive mail: Outlook sends through
+Microsoft's servers, which cannot reach `localhost`. Instead, meetings are
+**dragged from Outlook (or the file manager) onto a project** in the web UI —
+see [Meetings](#meetings).
 
-**Medusa → Outlook (scheduling):**
-
-- When you schedule a meeting in Medusa (with a person, a role, or several
-  people from the project), Medusa opens a **pre-filled Outlook meeting form**
-  (Outlook deep link; `.ics` file as fallback) with subject, attendees, proposed
-  time, recurrence hint, and a body containing a Medusa marker that links the
-  event to the project.
-- You send the invitation from Outlook. Because it is a real Outlook meeting,
-  attendees can **accept, decline, or propose a new time** as usual, and you can
-  use Outlook's Scheduling Assistant to find a slot and move occurrences around.
-
-**Outlook → Medusa (tracking):**
-
-- Medusa reads your Outlook calendar through an **ICS feed URL published from
-  Outlook** ("Publish calendar" in Outlook settings), polled periodically.
-- Every occurrence is tracked: moved, rescheduled, and cancelled occurrences
-  are recorded in the meeting file.
-- Meetings created via Medusa are matched to their project by the marker.
-- **External meetings** (organized by others) appear in an **"Unassigned
-  meetings" inbox** in Medusa. Assign them to a project — optionally as part of
-  an existing meeting series — with one click. Rules (e.g. subject contains
-  "Auth Migration", organizer is Jane) can assign recurring external meetings
-  automatically.
-
-**Medusa calendar feed (optional):** Medusa also serves
-`http://localhost:<port>/calendar.ics` containing Medusa-only items (todo due
-dates, check-in reminders). Note: subscribed calendars are read-only, cannot
-send invitations, and Outlook on the web/new Outlook fetch subscriptions from
-Microsoft's servers, which cannot reach `localhost` — so this feed only works
-with clients that fetch locally.
+Medusa reads iCalendar files (`.ics`) and e-mails (`.eml`) with an invitation
+in them, as Outlook and other clients create them. Outlook's `.msg` format is
+not supported: save the meeting as `.ics` (or the invitation as `.eml`)
+instead. Times are converted to your local time zone (Outlook's Windows time
+zone names are understood).
 
 **People autocomplete:** people come from **JIRA**, wiki and **Slack** users
 and from your projects (name, email, IDs), see
 [People Autocomplete](#people-autocomplete). No directory/Graph access is
 needed.
 
-A full Microsoft Graph integration (directory search, true two-way calendar
-sync, RSVP status of attendees) may be added later.
+A full Microsoft Graph integration (directory search, calendar sync, RSVP
+status of attendees) may be added later.
 
 ### AI Agents
 
@@ -621,19 +609,57 @@ contain the raw message text plus the thread's top message.
 
 ## Meetings
 
-- Meetings can be with an individual person, with everyone holding a given
-  **role**, or with multiple people.
-- **One-off** or **recurring** (e.g. weekly, bi-weekly, monthly).
-- A project can have **multiple recurring meetings**, e.g. separate check-in
-  meetings with the architect, the product manager, and a group of
-  stakeholders.
-- **Every occurrence is tracked individually**: its actual date and time,
-  whether it was moved, held, or cancelled, plus notes and action items.
-- Meetings organized by others can be **assigned to projects** (see
-  [Calendar](#calendar-outlook)).
-- Action items from meeting notes become todos.
-- Medusa highlights recurring meetings whose occurrences were repeatedly
-  cancelled or not rescheduled.
+Meetings are part of a project: they are stored in its `project.md` (see
+[Meetings Section](#meetings-section)) and listed in its **Meetings** section
+below the links, **newest first**. Each meeting has:
+
+- **Title**, **date and time** (and an end, a location, and a link to join
+  online, e.g. Teams)
+- **Participants** — the organizer and the attendees (rooms are left out)
+- **Description** — Markdown; for meetings from Outlook, the invitation text
+  (dial-in details of Teams, Zoom and the like are left out)
+- **Attachments** — files (in the project's `attachments/` folder) and links
+- **Todos** — its own todo list, like the todos of the project and its links
+- **Status** — cancelled or not
+
+**Editing:** meetings are fully editable in place, like links: click a
+meeting to edit its title, date and time, location, online link,
+description, attachments and status. The participants of a meeting are a
+list like the project's people (without roles): add, edit, remove and
+reorder them in place, with names and emails completed from the people
+directory; the organizer and you are marked. "+ Add meeting" creates a
+meeting from scratch. Files are attached by
+dropping them on a meeting or with 📎; removing a file from a meeting (or
+deleting the meeting) deletes it from `attachments/` unless another meeting
+lists it.
+
+**From Outlook:** drag a meeting from Outlook onto the project page: an
+`.ics` file, or the invitation e-mail as `.eml` (several files at once work,
+too). "Import files…" in the Meetings section does the same without drag and
+drop. Each occurrence of a recurring meeting is dropped on its own.
+
+**Updates:** a meeting from Outlook is identified by its Outlook id (and the
+occurrence, for a series). Dropping it again — e.g. the update after the
+organizer moved it — updates the meeting. If the invitation differs in more
+than the date and time, Medusa asks what to take over:
+
+- **Date and time only** — the new date, time and end (and a
+  cancellation); your title, location, participants, description and
+  attachments stay as they are.
+- **All information** — title, time, location, participants and description
+  are taken over (your edits of these are replaced), and new attachments are
+  added.
+
+Todos are kept either way. An invitation that
+is older than the saved meeting (by Outlook's update counter and
+modification time) is ignored. A cancellation marks the meeting as
+cancelled.
+
+**Participants become people:** participants that are not yet among the
+project's people are added (matched by email, else by name; without a role),
+both for dropped meetings and when you edit participants. You are not: enter
+your email addresses in Settings → Projects (your JIRA and wiki emails count
+as well).
 
 ---
 
@@ -643,7 +669,7 @@ Medusa periodically asks you about each active project (interval configurable
 per project, e.g. weekly):
 
 - What is the current progress and state?
-- Did the regular meetings take place? (pre-filled from the calendar feed)
+- Did the regular meetings take place? (pre-filled from the project's meetings)
 - Are there new action items or todos?
 
 Prompts appear **in the web UI** and as **desktop notifications**. Answers are
@@ -671,8 +697,6 @@ Main views:
   dates are always chronological, projects and groups alphabetical.
   Archived projects are read-only.
 - **Todos** — all todos across projects.
-- **Meetings** — upcoming occurrences across projects and the "Unassigned
-  meetings" inbox.
 - **Archive** — archived projects.
 - **Settings** — root folder, ignore patterns, port, auto-launch, integrations,
   AI backend, polling intervals, roles, date labels, update.
@@ -713,9 +737,8 @@ token_env = ""            # optional, comma-separated variables; otherwise ~/.me
 poll_minutes = 240
 todo_reactions = ["eyes"]
 
-[calendar]
-ics_url_env = "MEDUSA_OUTLOOK_ICS_URL"   # published Outlook calendar
-poll_interval = "15m"
+[meetings]
+my_emails = ["me@example.com"]   # not added to a project's people from meetings
 
 [notifications]
 desktop = true
@@ -769,7 +792,7 @@ folder are **not** touched.
 - **Storage:** Markdown + YAML front matter in the root folder; file watcher for
   external changes.
 - **Background jobs:** in-process scheduler for JIRA refresh, Slack polling,
-  calendar feed polling, and check-in reminders. No external queue or cron.
+  and check-in reminders. No external queue or cron.
 - **Notifications:** in-app and desktop notifications.
 - **Platforms:** Linux and macOS.
 
@@ -782,8 +805,8 @@ folder are **not** touched.
 2. **Todos and check-ins.**
 3. **JIRA integration** (incl. people autocomplete).
 4. **Slack monitoring** and todo extraction (incl. people autocomplete).
-5. **Calendar:** scheduling via Outlook deep links, tracking via published ICS
-   feed, unassigned-meetings inbox.
+5. ~~**Calendar:**~~ Done differently: meetings are dropped from Outlook onto
+   a project (`.ics` / `.eml`), see [Meetings](#meetings).
 6. **AI agents** for summaries.
 7. **Attention views:** urgent and overdue projects.
 8. ~~**In-app updates.**~~ Done: update notification, Settings → Updates,
@@ -794,12 +817,9 @@ folder are **not** touched.
 
 ## Open Questions
 
-- **Outlook calendar publishing:** is "Publish calendar" with full details
-  allowed by our tenant policy? If not, alternatives are a periodic `.ics`
-  export or (later) Microsoft Graph.
-- **Outlook deep links:** which Outlook client is used (web, new Outlook,
-  classic)? This determines how the pre-filled meeting form is opened and
-  whether recurrence can be pre-filled.
+- **Dragging meetings out of Outlook:** which Outlook client is used (web,
+  new Outlook, classic)? Classic Outlook on Windows drags `.msg` files, which
+  Medusa cannot read; there, meetings have to be saved as `.ics` first.
 - **Definitions for "urgent" and "overdue" projects:** to be specified.
 
 ---

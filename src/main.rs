@@ -1,8 +1,10 @@
 mod atlassian;
 mod config;
+mod ical;
 mod jira;
 mod links;
 mod markdown;
+mod meetings;
 mod members;
 mod paths;
 mod people;

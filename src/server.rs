@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use axum::Json;
 use axum::Router;
-use axum::extract::{Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -26,7 +26,7 @@ use crate::people;
 use crate::project::STATUSES;
 use crate::service;
 use crate::slack;
-use crate::store::{LinkMeta, Project, ProjectInput, Store, StoreError, today};
+use crate::store::{ImportResult, LinkMeta, Project, ProjectInput, Store, StoreError, today};
 use crate::update;
 use crate::wiki;
 
@@ -136,6 +136,15 @@ pub fn router(state: Shared) -> Router {
         .route("/api/project", get(get_project).put(update_project))
         .route("/api/project/archive", post(archive_project))
         .route("/api/project/unarchive", post(unarchive_project))
+        .route(
+            "/api/project/meetings",
+            post(import_meetings).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/project/meetings/attach",
+            post(attach_files).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route("/api/project/meetings/attachment", get(meeting_attachment))
         .route("/api/groups", post(create_group))
         .route("/api/groups/rename", post(rename_group))
         .route("/api/groups/delete", post(delete_group))
@@ -273,6 +282,8 @@ struct Status {
     autostart_supported: bool,
     roles: Vec<String>,
     date_labels: Vec<String>,
+    /// Your email addresses (marked in meeting participants).
+    my_emails: Vec<String>,
     statuses: &'static [&'static str],
     jira: JiraStatus,
     wiki: WikiStatus,
@@ -325,6 +336,7 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
         autostart_supported: service::manager() != service::Manager::None,
         roles: config.roles.available.clone(),
         date_labels: config.dates.labels.clone(),
+        my_emails: config.my_emails(),
         statuses: STATUSES,
         jira: {
             let problem = jira::setup_problem(&state.home, &config.jira);
@@ -620,6 +632,151 @@ async fn update_project(
     }
     remember_people(&state.home, &project);
     Ok(annotate(&state, project).await)
+}
+
+/// Dropped files are sent base64-encoded in JSON (the API only accepts JSON).
+const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct UploadedFile {
+    name: String,
+    /// Base64.
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct MeetingFiles {
+    files: Vec<UploadedFile>,
+    /// Only report what would happen.
+    #[serde(default)]
+    dry_run: bool,
+    /// For meetings that exist already: `all` (default) or `schedule`
+    /// (date and time only).
+    #[serde(default)]
+    update: String,
+}
+
+fn decode_files(files: Vec<UploadedFile>) -> Result<Vec<(String, Vec<u8>)>, ApiError> {
+    files
+        .into_iter()
+        .map(|file| {
+            let data = crate::ical::decode_base64(&file.data).ok_or_else(|| {
+                StoreError::Invalid(format!("{}: the file was not sent correctly", file.name))
+            })?;
+            Ok((file.name, data))
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+struct ImportResponse {
+    project: Project,
+    results: Vec<ImportResult>,
+}
+
+/// Creates or updates meetings from dropped `.ics` / `.eml` files.
+async fn import_meetings(
+    State(state): State<Shared>,
+    Query(q): Query<IdQuery>,
+    Json(body): Json<MeetingFiles>,
+) -> Result<Json<ImportResponse>, ApiError> {
+    let update = match body.update.as_str() {
+        "" | "all" => crate::meetings::Update::All,
+        "schedule" => crate::meetings::Update::Schedule,
+        other => return Err(StoreError::Invalid(format!("unknown update {other:?}")).into()),
+    };
+    let dry_run = body.dry_run;
+    let files = decode_files(body.files)?;
+    let me = state.config.read().await.my_emails();
+    let _guard = state.write_lock.lock().await;
+    let store = store(&state).await?;
+    let id = q.id.clone();
+    let (project, results) = tokio::task::spawn_blocking(move || {
+        store.import_meetings(
+            &id,
+            &files,
+            &me,
+            &jiff::tz::TimeZone::system(),
+            update,
+            dry_run,
+        )
+    })
+    .await??;
+    remember_people(&state.home, &project);
+    let project = annotate(&state, project).await.0;
+    Ok(Json(ImportResponse { project, results }))
+}
+
+#[derive(Deserialize)]
+struct AttachQuery {
+    id: String,
+    key: String,
+}
+
+/// Attaches files to a meeting.
+async fn attach_files(
+    State(state): State<Shared>,
+    Query(q): Query<AttachQuery>,
+    Json(body): Json<MeetingFiles>,
+) -> ApiResult<Project> {
+    let files = decode_files(body.files)?;
+    let _guard = state.write_lock.lock().await;
+    let store = store(&state).await?;
+    let project =
+        tokio::task::spawn_blocking(move || store.attach_files(&q.id, &q.key, &files)).await??;
+    Ok(annotate(&state, project).await)
+}
+
+#[derive(Deserialize)]
+struct AttachmentQuery {
+    id: String,
+    name: String,
+}
+
+/// Serves a file attached to a meeting. Only PDFs and pictures are shown in
+/// the browser; everything else (e.g. HTML) is downloaded.
+async fn meeting_attachment(
+    State(state): State<Shared>,
+    Query(q): Query<AttachmentQuery>,
+) -> Result<Response, ApiError> {
+    let path = store(&state).await?.meeting_attachment(&q.id, &q.name)?;
+    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let ext = q
+        .name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (content_type, inline) = match ext.as_str() {
+        "pdf" => ("application/pdf", true),
+        "png" => ("image/png", true),
+        "jpg" | "jpeg" => ("image/jpeg", true),
+        "gif" => ("image/gif", true),
+        "webp" => ("image/webp", true),
+        _ => ("application/octet-stream", false),
+    };
+    let encoded: String = q
+        .name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let disposition = format!(
+        "{}; filename*=UTF-8''{encoded}",
+        if inline { "inline" } else { "attachment" }
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        data,
+    )
+        .into_response())
 }
 
 async fn archive_project(
