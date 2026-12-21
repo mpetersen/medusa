@@ -508,7 +508,7 @@ Move all services to Okta.
             "{rendered}"
         );
         assert!(rendered.ends_with(
-            "- one\n\n## People\n\n- name: Jane Doe\n  email: jane@example.com\n  role: architect\n  slack: U012\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - monitor: true\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n"
+            "- one\n\n## People\n\n| Name | Email | Role | slack |\n| --- | --- | --- | --- |\n| Jane Doe | jane@example.com | architect | U012 |\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - monitor: true\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n"
         ), "{rendered}");
         assert_eq!(ProjectDoc::parse(&rendered).unwrap(), doc);
     }

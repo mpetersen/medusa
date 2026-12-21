@@ -17,7 +17,8 @@ use crate::config::JiraConfig;
 use crate::paths::{MedusaHome, write_atomic};
 use crate::people;
 
-const FIELDS: &str = "summary,status,assignee,reporter,priority,issuetype,duedate,updated";
+// Not fetched: priority and reporter (the author).
+const FIELDS: &str = "summary,status,assignee,issuetype,duedate,updated";
 
 /// The people in one (custom) field of an issue.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -53,9 +54,7 @@ pub struct Issue {
     /// `new`, `indeterminate` or `done` (JIRA's status categories).
     pub status_category: String,
     pub issue_type: String,
-    pub priority: String,
     pub assignee: Option<User>,
-    pub reporter: Option<User>,
     /// People from the configured people fields (e.g. "PdM Lead"), in the
     /// configured order; fields without a value are left out.
     pub roles: Vec<Role>,
@@ -238,9 +237,7 @@ fn parse_issue(key: &str, v: &Value, people_fields: &[PeopleField]) -> Issue {
         status: text(fields, &["status", "name"]),
         status_category: text(fields, &["status", "statusCategory", "key"]),
         issue_type: text(fields, &["issuetype", "name"]),
-        priority: text(fields, &["priority", "name"]),
         assignee: user(&fields["assignee"]),
-        reporter: user(&fields["reporter"]),
         roles: people_fields
             .iter()
             .map(|f| Role {
@@ -285,9 +282,9 @@ pub fn refresh(
 
 /// The people of an issue as directory entries.
 pub fn people_of(issue: &Issue, today: &str) -> Vec<people::Person> {
-    [&issue.assignee, &issue.reporter]
-        .into_iter()
-        .flatten()
+    issue
+        .assignee
+        .iter()
         .chain(issue.roles.iter().flat_map(|r| &r.users))
         .map(|u| people::Person {
             name: u.name.clone(),
@@ -365,12 +362,10 @@ mod tests {
         assert_eq!(issue.status, "In Progress");
         assert_eq!(issue.status_category, "indeterminate");
         assert_eq!(issue.issue_type, "Story");
-        assert_eq!(issue.priority, "High");
         assert_eq!(issue.due, "2027-01-10");
         assert_eq!(issue.assignee.as_ref().unwrap().id, "acc-1");
-        assert_eq!(issue.reporter.as_ref().unwrap().id, "bob");
         let people = people_of(&issue, "2026-12-20");
-        assert_eq!(people.len(), 2);
+        assert_eq!(people.len(), 1);
         assert_eq!(people[0].email, "jane@example.com");
         // Unassigned issues have `"assignee": null`.
         let json: Value = serde_json::from_str(r#"{"fields":{"assignee":null}}"#).unwrap();

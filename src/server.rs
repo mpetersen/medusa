@@ -27,6 +27,7 @@ use crate::project::STATUSES;
 use crate::service;
 use crate::slack;
 use crate::store::{LinkMeta, Project, ProjectInput, Store, StoreError, today};
+use crate::update;
 use crate::wiki;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -50,6 +51,8 @@ pub struct AppState {
     wiki_cache: RwLock<wiki::Cache>,
     /// Slack thread data and handled messages (`~/.medusa/slack.json`).
     slack_state: RwLock<slack::State>,
+    /// Result of the last check for a newer version.
+    update: RwLock<update::Info>,
 }
 
 type Shared = Arc<AppState>;
@@ -62,6 +65,7 @@ pub async fn run(home: MedusaHome) -> Result<()> {
     let slack_state = slack::State::load(&home.slack_state_file());
     let state = Arc::new(AppState {
         slack_state: RwLock::new(slack_state),
+        update: RwLock::new(update::Info::default()),
         jira_cache: RwLock::new(jira_cache),
         wiki_cache: RwLock::new(wiki_cache),
         home,
@@ -73,6 +77,7 @@ pub async fn run(home: MedusaHome) -> Result<()> {
     });
 
     tokio::spawn(link_refresh_loop(state.clone()));
+    tokio::spawn(update_check_loop(state.clone()));
 
     let signals = state.clone();
     tokio::spawn(async move {
@@ -150,6 +155,8 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/api/jira/test", post(test_jira))
         .route("/api/people", get(list_people))
+        .route("/api/update/check", post(check_update))
+        .route("/api/update", post(start_update))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
@@ -270,6 +277,7 @@ struct Status {
     jira: JiraStatus,
     wiki: WikiStatus,
     slack: SlackStatus,
+    update: update::Info,
 }
 
 #[derive(Serialize)]
@@ -342,6 +350,7 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
                 problem: problem.filter(|_| !untouched),
             }
         },
+        update: state.update.read().await.clone(),
         slack: {
             let problem = slack::setup_problem(&state.home, &config.slack);
             let stored = slack::stored_tokens(&state.home).len();
@@ -411,14 +420,9 @@ fn link_meta(config: &Config, caches: &Caches<'_>, url: &str, kind: &str) -> Opt
         }
         "jira" if jira::is_configured_host(&config.jira, url) => {
             let issue = jira_cache.issues.get(&jira::issue_key(url)?)?;
+            // Only the title: JIRA's author (reporter) is not used.
             Some(LinkMeta {
                 title: issue.summary.clone(),
-                authors: issue
-                    .reporter
-                    .iter()
-                    .map(|r| r.name.clone())
-                    .filter(|n| !n.is_empty())
-                    .collect(),
                 ..Default::default()
             })
         }
@@ -730,8 +734,10 @@ struct RefreshResult {
     wiki: Option<wiki::Page>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slack: Option<slack::Thread>,
-    /// Todos added to the project (monitored Slack threads).
+    /// Todos added to the project (monitored Slack links).
     todos_added: usize,
+    /// Messages found that should be todos (new or already handled).
+    todos_found: usize,
     /// Fetched title and authors (used for empty fields only).
     title: String,
     authors: Vec<String>,
@@ -760,6 +766,7 @@ async fn refresh_link(
         wiki: None,
         slack: None,
         todos_added: 0,
+        todos_found: 0,
         title: String::new(),
         authors: Vec::new(),
     };
@@ -817,9 +824,10 @@ async fn refresh_link(
             };
             let mut targets = BTreeMap::new();
             targets.insert(input.url.clone(), monitored);
-            let (threads, added) = refresh_threads(&state, &store, targets).await?;
+            let (threads, added, found) = refresh_threads(&state, &store, targets).await?;
             result.slack = threads.into_iter().next();
             result.todos_added = added;
+            result.todos_found = found;
         }
         other => {
             return Err(StoreError::Invalid(format!("{other} links cannot be refreshed")).into());
@@ -850,7 +858,7 @@ async fn refresh_threads(
     state: &AppState,
     store: &Store,
     targets: BTreeMap<String, Vec<String>>,
-) -> Result<(Vec<slack::Thread>, usize)> {
+) -> Result<(Vec<slack::Thread>, usize, usize)> {
     let config = state.config.read().await.slack.clone();
     let home = state.home.clone();
     // Monitored links are checked for todos; conversations from where the
@@ -898,6 +906,7 @@ async fn refresh_threads(
     let mut slack_state = state.slack_state.write().await;
     let mut threads = Vec::new();
     let mut added_total = 0;
+    let mut found_total = 0;
     let mut seen_people = Vec::new();
     for (url, result) in fetched {
         let thread = match result {
@@ -905,40 +914,10 @@ async fn refresh_threads(
                 let mut thread = fetched.thread.clone();
                 thread.fetched_at = now;
                 let projects = targets.get(&url).cloned().unwrap_or_default();
-                let new: Vec<&slack::TodoMessage> = fetched
-                    .todo_messages
-                    .iter()
-                    .filter(|m| !slack_state.is_handled(&url, &m.ts))
-                    .collect();
-                // Also with no new todos: fixes the created dates of existing
-                // Slack todos (written only if anything changed).
                 if !projects.is_empty() {
-                    let todos: Vec<crate::todos::Todo> = new
-                        .iter()
-                        .map(|m| crate::todos::Todo {
-                            text: format!("{} [↗]({})", m.text, m.permalink),
-                            // The day of the message, not the day it was found.
-                            created: crate::store::slack_date(&m.ts)
-                                .unwrap_or_else(|| today.clone()),
-                            extra: vec![("slack".into(), m.ts.clone())],
-                            notes: if m.context.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![format!("> Thread: {}", m.context)]
-                            },
-                            ..Default::default()
-                        })
-                        .collect();
-                    for id in &projects {
-                        match store.add_link_todos(id, &url, &todos) {
-                            Ok(n) => added_total += n,
-                            Err(e) => eprintln!("warning: adding Slack todos to {id}: {e:#}"),
-                        }
-                    }
-                    let added_at = now_millis();
-                    for m in new {
-                        slack_state.mark_handled(&url, &m.ts, added_at);
-                    }
+                    added_total +=
+                        apply_slack_todos(&mut slack_state, store, &url, &projects, &fetched);
+                    found_total += fetched.todo_messages.len();
                 }
                 seen_people.extend(fetched.people);
                 thread
@@ -965,7 +944,60 @@ async fn refresh_threads(
     if changed {
         dir.save(&path)?;
     }
-    Ok((threads, added_total))
+    Ok((threads, added_total, found_total))
+}
+
+/// Adds todos for Slack messages that were not handled yet to the link in
+/// the given projects, and marks them handled. Also fixes the created dates
+/// of the link's existing Slack todos. Callers hold the write lock. Returns
+/// the number of todos added.
+fn apply_slack_todos(
+    slack_state: &mut slack::State,
+    store: &Store,
+    url: &str,
+    projects: &[String],
+    fetched: &slack::Fetched,
+) -> usize {
+    let messages = &fetched.todo_messages;
+    // A reaction removed since the last check: reacting again makes a new todo.
+    if fetched.reactions_readable {
+        slack_state.forget_removed_reactions(url, &fetched.reacted);
+    }
+    let today = today();
+    let new: Vec<&slack::TodoMessage> = messages
+        .iter()
+        .filter(|m| !slack_state.is_handled(url, &m.ts))
+        .collect();
+    let todos: Vec<crate::todos::Todo> = new
+        .iter()
+        .map(|m| crate::todos::Todo {
+            text: format!("{} [↗]({})", m.text, m.permalink),
+            // The day of the message, not the day it was found.
+            created: crate::store::slack_date(&m.ts).unwrap_or_else(|| today.clone()),
+            extra: vec![("slack".into(), m.ts.clone())],
+            notes: if m.context.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("> Thread: {}", m.context)]
+            },
+            ..Default::default()
+        })
+        .collect();
+    let mut added = 0;
+    for id in projects {
+        match store.add_link_todos(id, url, &todos) {
+            Ok(n) => added += n,
+            Err(e) => eprintln!("warning: adding Slack todos to {id}: {e:#}"),
+        }
+    }
+    let added_at = now_millis();
+    for m in new {
+        slack_state.mark_handled(url, &m.ts, added_at);
+        if fetched.reacted.contains(&m.ts) {
+            slack_state.mark_reacted(url, &m.ts);
+        }
+    }
+    added
 }
 
 /// Fetches wiki pages (blocking HTTP off the async runtime) and stores the
@@ -1210,6 +1242,36 @@ async fn remove_slack_token(
     let _guard = state.write_lock.lock().await;
     slack::remove_token(&state.home, input.index)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Checks GitHub for a newer version now.
+async fn check_update(State(state): State<Shared>) -> ApiResult<update::Info> {
+    let info = tokio::task::spawn_blocking(|| update::check(VERSION, now_secs())).await?;
+    *state.update.write().await = info.clone();
+    Ok(Json(info))
+}
+
+/// Starts the installer in the background; it replaces the binary and
+/// restarts Medusa (the UI waits for the new version).
+async fn start_update(State(state): State<Shared>) -> ApiResult<serde_json::Value> {
+    let home = state.home.clone();
+    tokio::task::spawn_blocking(move || update::start_detached(&home))
+        .await?
+        .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
+    Ok(Json(
+        json!({ "ok": true, "log": state.home.logs_dir().join("update.log") }),
+    ))
+}
+
+/// Checks for a newer version shortly after the start, then twice a day.
+async fn update_check_loop(state: Shared) {
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    loop {
+        if let Ok(info) = tokio::task::spawn_blocking(|| update::check(VERSION, now_secs())).await {
+            *state.update.write().await = info;
+        }
+        tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+    }
 }
 
 async fn list_people(State(state): State<Shared>) -> ApiResult<Vec<people::Person>> {

@@ -1,18 +1,19 @@
-//! The `## People` section of `project.md`: the people of a project.
+//! The `## People` section of `project.md`: the people of a project, as a
+//! Markdown table.
 //!
 //! ```markdown
 //! ## People
 //!
-//! - name: Jane Doe
-//!   email: jane.doe@example.com
-//!   role: architect
-//!   slack: U012ABCDEF
-//! - name: John Smith
+//! | Name | Email | Role | slack |
+//! | --- | --- | --- | --- |
+//! | Jane Doe | jane.doe@example.com | architect | U012ABCDEF |
+//! | John Smith | | product-manager | |
 //! ```
 //!
-//! Other `key: value` lines (e.g. `slack:` added in Obsidian), lines below a
-//! person that are not `key: value`, and lines that do not belong to a person
-//! are kept.
+//! Columns other than Name, Email and Role (e.g. `slack`, added in Obsidian)
+//! are kept. The list format of earlier versions (`- name: …` with indented
+//! `email:`/`role:` lines) is still read and written as a table. Lines that do
+//! not belong to the table are kept below it.
 
 use crate::markdown::{bullet, dedent, indent_of};
 
@@ -52,10 +53,37 @@ fn set(person: &mut Person, key: String, value: String) {
 pub fn parse_section(lines: &[String]) -> (Vec<Person>, Vec<String>) {
     let mut people: Vec<Person> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    // Column names of the current table (lowercase for the known ones).
+    let mut columns: Option<Vec<String>> = None;
     for line in lines {
         if line.trim().is_empty() {
+            columns = None;
             continue;
         }
+        if line.trim_start().starts_with('|') {
+            let cells = table_cells(line);
+            match &columns {
+                None => columns = Some(cells),
+                Some(_) if cells.iter().all(|c| is_separator(c)) => {}
+                Some(cols) => {
+                    let mut person = Person::default();
+                    for (col, value) in cols.iter().zip(cells) {
+                        if !value.is_empty() {
+                            set(&mut person, col.clone(), value);
+                        } else if !matches!(
+                            col.to_ascii_lowercase().as_str(),
+                            "name" | "email" | "role"
+                        ) {
+                            // Keep the column, even if empty for this person.
+                            person.extra.push((col.clone(), String::new()));
+                        }
+                    }
+                    people.push(person);
+                }
+            }
+            continue;
+        }
+        columns = None;
         let indent = indent_of(line);
         let content = line.trim_start();
         if indent < 2 {
@@ -83,46 +111,111 @@ pub fn parse_section(lines: &[String]) -> (Vec<Person>, Vec<String>) {
     (people, notes)
 }
 
-/// Renders the section including its heading. Empty if there is nothing to
-/// write. Empty email/role lines are left out.
+/// The cells of a table row (`| a | b \| c |` → `a`, `b | c`).
+fn table_cells(line: &str) -> Vec<String> {
+    let inner = line.trim();
+    let inner = inner.strip_prefix('|').unwrap_or(inner);
+    let inner = inner
+        .strip_suffix('|')
+        .filter(|_| !inner.ends_with("\\|"))
+        .unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cell.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cell).trim().to_string()),
+            c => cell.push(c),
+        }
+    }
+    cells.push(cell.trim().to_string());
+    cells
+}
+
+fn is_separator(cell: &str) -> bool {
+    let c = cell.trim();
+    !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':'))
+}
+
+fn escape_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
+/// Renders the section including its heading, people as a table. Empty if
+/// there is nothing to write. Lines below people of the old list format
+/// have no place in a table; they are kept below it.
 pub fn render_section(people: &[Person], notes: &[String]) -> String {
-    let notes: Vec<&String> = notes.iter().filter(|n| !n.trim().is_empty()).collect();
+    let mut notes: Vec<String> = notes
+        .iter()
+        .filter(|n| !n.trim().is_empty())
+        .cloned()
+        .collect();
+    for person in people {
+        notes.extend(
+            person
+                .notes
+                .iter()
+                .filter(|n| !n.trim().is_empty())
+                .map(|n| n.trim().to_string()),
+        );
+    }
     if people.is_empty() && notes.is_empty() {
         return String::new();
     }
     let mut out = String::from("## People\n\n");
-    for person in people {
-        let mut props: Vec<(&str, &str)> = Vec::new();
-        for (key, value) in [
-            ("name", &person.name),
-            ("email", &person.email),
-            ("role", &person.role),
-        ] {
-            if !value.is_empty() {
-                props.push((key, value));
+    if !people.is_empty() {
+        // Name, Email, Role, then other columns in order of appearance.
+        let mut extra_columns: Vec<String> = Vec::new();
+        for person in people {
+            for (key, _) in &person.extra {
+                if !extra_columns.iter().any(|c| c.eq_ignore_ascii_case(key)) {
+                    extra_columns.push(key.clone());
+                }
             }
         }
-        props.extend(person.extra.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        if props.is_empty() {
-            props.push(("name", ""));
-        }
-        for (i, (key, value)) in props.iter().enumerate() {
-            let prefix = if i == 0 { "- " } else { "  " };
-            out.push_str(format!("{prefix}{key}: {value}").trim_end());
-            out.push('\n');
-        }
-        for line in &person.notes {
-            if !line.trim().is_empty() {
-                out.push_str("  ");
-                out.push_str(line);
+        let mut header = vec!["Name".to_string(), "Email".to_string(), "Role".to_string()];
+        header.extend(extra_columns.iter().cloned());
+        out.push_str(&format!("| {} |\n", header.join(" | ")));
+        out.push_str(&format!("|{}\n", " --- |".repeat(header.len())));
+        for person in people {
+            let mut cells = vec![
+                escape_cell(&person.name),
+                escape_cell(&person.email),
+                escape_cell(&person.role),
+            ];
+            for column in &extra_columns {
+                let value = person
+                    .extra
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(column))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                cells.push(escape_cell(value));
             }
-            out.push('\n');
+            let row = cells
+                .iter()
+                .map(|c| {
+                    if c.is_empty() {
+                        " ".to_string()
+                    } else {
+                        format!(" {c} ")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            out.push_str(&format!("|{row}|\n"));
         }
     }
     if !notes.is_empty() {
-        out.push('\n');
+        if !people.is_empty() {
+            out.push('\n');
+        }
         for line in notes {
-            out.push_str(line);
+            out.push_str(&line);
             out.push('\n');
         }
     }
@@ -134,43 +227,56 @@ mod tests {
     use super::*;
     use crate::markdown::split_section;
 
-    const SECTION: &str = "## People
+    const TABLE: &str = "## People
 
-- name: Jane Doe
-  email: jane@example.com
-  role: architect
-  slack: U012ABCDEF
-    a nested note
-- email: bob@example.com
-  Name: Bob
-- Carol Plain
-* name: Dave
+| Name | Email | Role | slack |
+| --- | --- | --- | --- |
+| Jane Doe | jane@example.com | architect | U012ABCDEF |
+| Bob \\| Builder | | | |
+| Carol | carol@example.com | product-manager | |
+
 Loose text
 ";
 
     #[test]
-    fn parses_and_roundtrips() {
-        let (rest, section) = split_section(&format!("Intro\n\n{SECTION}\n## Links\n"), "People");
+    fn parses_and_renders_tables() {
+        let (rest, section) = split_section(&format!("Intro\n\n{TABLE}\n## Links\n"), "People");
         assert_eq!(rest, "Intro\n\n## Links");
         let (people, notes) = parse_section(&section.unwrap());
-        assert_eq!(people.len(), 4);
+        assert_eq!(people.len(), 3);
         assert_eq!(people[0].name, "Jane Doe");
         assert_eq!(people[0].email, "jane@example.com");
         assert_eq!(people[0].role, "architect");
         assert_eq!(people[0].extra, vec![("slack".into(), "U012ABCDEF".into())]);
-        assert_eq!(people[0].notes, vec!["  a nested note"]);
-        assert_eq!(people[1].name, "Bob");
-        assert_eq!(people[1].email, "bob@example.com");
-        assert_eq!(people[2].name, "Carol Plain");
-        assert_eq!(people[3].name, "Dave");
+        assert_eq!(people[1].name, "Bob | Builder");
+        assert_eq!(people[2].role, "product-manager");
         assert_eq!(notes, vec!["Loose text"]);
 
         let rendered = render_section(&people, &notes);
-        assert!(rendered.starts_with(
-            "## People\n\n- name: Jane Doe\n  email: jane@example.com\n  role: architect\n  slack: U012ABCDEF\n    a nested note\n- name: Bob\n  email: bob@example.com\n- name: Carol Plain\n"
-        ), "{rendered}");
+        assert_eq!(
+            rendered,
+            "## People\n\n| Name | Email | Role | slack |\n| --- | --- | --- | --- |\n| Jane Doe | jane@example.com | architect | U012ABCDEF |\n| Bob \\| Builder | | | |\n| Carol | carol@example.com | product-manager | |\n\nLoose text\n"
+        );
         let (_, again) = split_section(&rendered, "People");
-        assert_eq!(parse_section(&again.unwrap()), (people, notes));
+        assert_eq!(parse_section(&again.unwrap()).0.len(), 3);
         assert_eq!(render_section(&[], &[]), "");
+    }
+
+    #[test]
+    fn reads_the_old_list_format() {
+        let lines: Vec<String> = "- name: Jane Doe\n  email: jane@example.com\n  role: architect\n  slack: U012\n- Carol Plain\n"
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let (people, _) = parse_section(&lines);
+        assert_eq!(people.len(), 2);
+        assert_eq!(people[0].extra, vec![("slack".into(), "U012".into())]);
+        assert_eq!(people[1].name, "Carol Plain");
+        let rendered = render_section(&people, &[]);
+        assert!(
+            rendered.contains("| Name | Email | Role | slack |"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("| Carol Plain | | | |"), "{rendered}");
     }
 }

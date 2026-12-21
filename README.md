@@ -118,6 +118,7 @@ The CLI is deliberately minimal. Everything else is configured in the web UI.
 | ------------------ | ------------------------------------------------------------------ |
 | `medusa start`     | Start Medusa in the background (via the OS service if registered). |
 | `medusa stop`      | Stop the running Medusa instance.                                  |
+| `medusa update`    | Update to the latest release (`--force`: reinstall anyway).        |
 | `medusa uninstall` | Stop Medusa, remove the auto-launch entry, and delete `~/.medusa`. |
 
 Two more commands are used internally: `medusa serve` runs the server in the
@@ -225,10 +226,10 @@ their own sections of the body, in this order: description, `## People`,
 `## Todos`, `## Links`. They read naturally in Obsidian, and todos are
 regular Markdown tasks.
 
-Each person is a list item with `name:`, `email:` and `role:` lines (empty
-ones are left out); other `key: value` lines, e.g. `slack:`, are kept. People
-in the front matter (written by earlier versions) are moved into the section
-on the next save, like links.
+People are a table with the columns Name, Email and Role; other columns,
+e.g. `slack`, are kept (a `|` in a cell is written as `\|`). People in the
+front matter or in the list format of earlier versions are read and written
+as a table on the next save.
 
 ```markdown
 ---
@@ -250,13 +251,10 @@ Move all internal services from the legacy auth server to Okta.
 
 ## People
 
-- name: Jane Doe
-  email: jane.doe@example.com
-  role: architect
-  slack: U012ABCDEF
-- name: John Smith
-  email: john.smith@example.com
-  role: product-manager
+| Name | Email | Role | slack |
+| --- | --- | --- | --- |
+| Jane Doe | jane.doe@example.com | architect | U012ABCDEF |
+| John Smith | john.smith@example.com | product-manager | |
 
 ## Todos
 
@@ -408,8 +406,7 @@ Set up in **Settings → JIRA**:
   from that variable, no token needs to be entered. Define it in
   `~/.medusa/medusa.env` (read when needed, no restart required); variables
   from your shell are only seen if Medusa was started from that shell.
-- **People fields:** JIRA fields that hold people besides assignee and
-  reporter, e.g. `PdM Lead`, `Architect`, `Engineering Lead`, `PgM Lead`.
+- **People fields:** JIRA fields that hold people besides the assignee, e.g. `PdM Lead`, `Architect`, `Engineering Lead`, `PgM Lead`.
   These are usually custom fields with instance-specific ids, so they are
   configured by the name shown in JIRA (Medusa looks up the id) or by id
   (`customfield_10042`). Single- and multi-user fields are supported.
@@ -417,13 +414,13 @@ Set up in **Settings → JIRA**:
   and reports which people fields were found.
 
 For each JIRA link (`…/browse/KEY-123`, `…?selectedIssue=KEY-123`, …), Medusa
-fetches the issue's **summary, status, assignee, reporter, type, priority, due
-date, and the configured people fields**:
+fetches the issue's **summary, status, assignee, type, due date, and the
+configured people fields** (not the priority or the author):
 
-- The **summary becomes the link title** and the **reporter its author** if
-  the link has none (saved in `project.md`, see [Links](#links)).
+- The **summary becomes the link title** if the link has none (saved in
+  `project.md`, see [Links](#links)).
 - Shown with the link: the issue key, a status pill, the assignee, type,
-  priority, due date, and when it was last updated. Errors (e.g. no access)
+  due date, and when it was last updated. Errors (e.g. no access)
   are shown at the link; the last good data is kept.
 - Refreshed in the background (interval configurable, default 60 minutes),
   right away for new links, and on demand with the link's **↻** button.
@@ -431,7 +428,7 @@ date, and the configured people fields**:
   data) and not written to `project.md`.
 - Uses the system's certificate store, so company CAs work.
 
-Everyone found (assignee, reporter, people fields) is added to the **people
+Everyone found (assignee, people fields) is added to the **people
 directory**, see
 [People Autocomplete](#people-autocomplete).
 
@@ -494,7 +491,8 @@ For these links:
   time of the last message. Every Slack link has a **↻** button.
 - **Monitoring** (checkbox in the link form, stored as `- monitor: true`; on
   by default for new Slack links): monitored links are checked every polling
-  interval (default 4 hours) and with **↻**. Messages that **@-mention you**
+  interval (default 4 hours) and with **↻**. An open project page shows new
+  todos within a minute. Messages that **@-mention you**
   or that **you react to** with one of the configured reactions (default 👀
   `eyes`) become **todos of the link**: `Author: message [↗](link to the
   message)`, with the first message of the thread as a note (in the file).
@@ -505,9 +503,11 @@ For these links:
   reactions cannot be read, the link says why; the tooltip of "monitored"
   shows the last check and how many of your todo reactions it found.
 - Each such todo carries the message id (`slack: 1700000123.000200`); its
-  `created` date is the date of the Slack message (UTC). A
-  message becomes a todo only once, even if you delete the todo; handled
-  messages are remembered in `~/.medusa/slack.json`.
+  `created` date is the date of the Slack message (UTC). A message becomes a
+  todo only once, even if you delete the todo (remembered per link in
+  `~/.medusa/slack.json`; forgotten when the link is removed). For a todo
+  from a reaction: remove the reaction, check (↻), and add it again to get a
+  new todo.
 - Posters, thread starters, and DM members are added to the people directory
   (with email if the token has `users:read.email`).
 
@@ -704,7 +704,7 @@ labels = ["testing", "stage", "production"]   # suggestions for project dates
 
 [jira]
 base_url = "https://example.atlassian.net"
-fields = ["status", "assignee", "priority", "duedate"]
+people_fields = ["PdM Lead", "Architect"]
 refresh_interval = "1h"
 token_env = "MEDUSA_JIRA_TOKEN"   # optional; otherwise ~/.medusa/secrets/jira
 
@@ -730,10 +730,21 @@ model = "claude-sonnet-5-5"
 
 ## Updating
 
-The web UI checks GitHub Releases for new versions and shows a notification.
-Clicking **Update** downloads the new binary, verifies its checksum, replaces
-`~/.medusa/bin/medusa`, and restarts the service. The current version is
-visible in Settings.
+Medusa checks GitHub Releases for a new version shortly after it starts and
+then twice a day. If there is one, the header shows **Update available**.
+Updating runs the installer again — the same procedure as the first
+installation: `install.sh` is downloaded, it downloads the new binary,
+verifies its checksum, replaces `~/.medusa/bin/medusa`, and restarts the
+service. Settings and projects are kept.
+
+- **Web UI:** Settings → **Updates** shows the installed and the latest
+  version, **Check now**, and **Update to …**. The page reloads once Medusa is
+  back with the new version. The installer's output goes to
+  `~/.medusa/logs/update.log`.
+- **Terminal:** `medusa update` (checks first; `--force` reinstalls anyway).
+- **Manually:** run the install command again (see
+  [Installation](#installation)); `MEDUSA_VERSION=v0.1.0` installs a specific
+  version.
 
 ---
 
@@ -775,7 +786,8 @@ folder are **not** touched.
    feed, unassigned-meetings inbox.
 6. **AI agents** for summaries.
 7. **Attention views:** urgent and overdue projects.
-8. **In-app updates.**
+8. ~~**In-app updates.**~~ Done: update notification, Settings → Updates,
+   `medusa update`.
 9. **Later:** Microsoft Graph integration, OS keychain for secrets.
 
 ---

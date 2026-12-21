@@ -386,7 +386,20 @@ const state = {
 async function loadStatus() {
   state.status = await api("GET", "/api/status");
   document.title = "Medusa";
+  showUpdateBadge();
   return state.status;
+}
+
+/** "Update available" in the header (leads to Settings → Updates). */
+function showUpdateBadge() {
+  const badge = document.getElementById("update-badge");
+  const u = state.status?.update;
+  if (!badge) return;
+  badge.classList.toggle("hidden", !u?.available);
+  if (u?.available) {
+    badge.textContent = `Update available: ${u.latest}`;
+    badge.title = `Medusa ${state.status.version} is installed. Click to update.`;
+  }
 }
 
 async function loadScan() {
@@ -1380,8 +1393,7 @@ async function viewProject(id) {
       const who = j.assignee?.name || j.assignee?.email || "";
       parts.push(personChip(who, { title: who ? `Assignee: ${who}` : "Unassigned", cls: who ? "" : "unassigned" }));
     }
-    const meta = [j.issue_type, j.priority].filter(Boolean).join(" · ");
-    if (meta) parts.push(h("span", { class: "jira-meta" }, meta));
+    if (j.issue_type) parts.push(h("span", { class: "jira-meta" }, j.issue_type));
     if (j.due) parts.push(h("span", { class: `todo-due ${dateTone(j.due)}`, title: `Due ${formatDate(j.due)}` }, `due ${relativeDate(j.due)}`));
     return parts;
   }
@@ -1475,14 +1487,34 @@ async function viewProject(id) {
       toast(`${r.todos_added} new todo${r.todos_added === 1 ? "" : "s"} from Slack`);
       reloadProject().catch(() => {});
     }
-    return r.jira || r.wiki || r.slack;
+    return r;
+  }
+
+  /** What a manual check of a monitored Slack link found. */
+  function slackCheckToast(r) {
+    const found = r.todos_found || 0;
+    const added = r.todos_added || 0;
+    if (r.slack?.reactions_error) {
+      toast(`Slack: your reactions cannot be read: ${r.slack.reactions_error}`, "error");
+    } else if (!found) {
+      toast("Slack: no @-mentions of you or todo reactions found here");
+    } else if (found > added) {
+      const old = found - added;
+      toast(
+        `Slack: ${old} message${old === 1 ? " was" : "s were"} already turned into todos before. ` +
+          "To get a new todo from a reaction, remove the reaction, refresh, then add it again.",
+      );
+    }
+    // New todos: refreshLink already said so.
   }
 
   async function refreshLinkButton(l, li, button) {
     button?.classList.add("spinning");
     try {
-      const data = await refreshLink(l);
+      const result = await refreshLink(l);
+      const data = result.jira || result.wiki || result.slack;
       if (data?.error) toast(`${{ jira: "JIRA", wiki: "Wiki", slack: "Slack" }[l.kind] || "Link"}: ${data.error}`, "error");
+      else if (l.kind === "slack" && l.monitor) slackCheckToast(result);
     } catch (e) {
       toast(e.message, "error");
     } finally {
@@ -2017,11 +2049,112 @@ async function viewProject(id) {
   }
 
   render();
+
+  // Todos that Medusa adds in the background (e.g. from Slack) show up
+  // without reloading: check every minute while the page is open and idle.
+  const todoSignature = (proj) =>
+    [...(proj.todos || []), ...proj.links.flatMap((l) => l.todos || [])].map((t) => `${t.slack || ""}|${t.text}`).join("\n");
+  const live = setInterval(async () => {
+    if (location.hash !== projectHref(currentId)) return clearInterval(live);
+    if (openEditors || inflight || pending || document.hidden) return;
+    try {
+      const fresh = await api("GET", `/api/project?id=${enc(currentId)}`);
+      if (openEditors || inflight || pending || location.hash !== projectHref(currentId)) return;
+      if (todoSignature(fresh) !== todoSignature(p)) {
+        pending = fresh;
+        settle();
+      }
+    } catch {
+      // Offline for a moment (e.g. during an update): try again later.
+    }
+  }, 60000);
 }
 
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
+
+/** Settings → Updates: version check and "Update now" (runs the installer). */
+function updatesPanel() {
+  const info = h("div", { class: "update-info" });
+  const actions = h("div", { class: "actions" });
+  const render = () => {
+    const u = state.status.update || {};
+    info.replaceChildren(
+      h("p", {}, "Installed: ", h("strong", {}, `Medusa ${state.status.version}`)),
+      u.error
+        ? h("p", { class: "notice warn small" }, `Could not check for updates: ${u.error}`)
+        : u.latest
+          ? h(
+              "p",
+              {},
+              "Latest release: ",
+              u.url ? externalLink(u.url, u.latest) : u.latest,
+              u.available ? h("span", { class: "badge update" }, "update available") : h("span", { class: "muted" }, " — up to date"),
+            )
+          : h("p", { class: "muted" }, "Not checked yet."),
+      u.checked_at ? h("p", { class: "muted small" }, `Checked ${relativeTime(u.checked_at)}. Medusa checks twice a day.`) : null,
+    );
+    actions.replaceChildren(
+      h("button", { type: "button", class: "button", onclick: checkNow }, "Check now"),
+      u.available ? h("button", { type: "button", class: "button primary", onclick: updateNow }, `Update to ${u.latest}`) : null,
+    );
+  };
+  async function checkNow(e) {
+    e.currentTarget.disabled = true;
+    try {
+      state.status.update = await api("POST", "/api/update/check", {});
+      showUpdateBadge();
+      toast(state.status.update.available ? `Medusa ${state.status.update.latest} is available` : state.status.update.error || "Medusa is up to date");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+    render();
+  }
+  async function updateNow() {
+    const target = state.status.update.latest;
+    if (!confirm(`Update Medusa to ${target}? The installer is downloaded again and Medusa restarts; your settings and projects are kept.`)) return;
+    const from = state.status.version;
+    try {
+      await api("POST", "/api/update", {});
+    } catch (err) {
+      return toast(err.message, "error");
+    }
+    info.replaceChildren(h("p", { class: "notice" }, `Updating to ${target}… Medusa restarts; this page reloads when it is back.`));
+    actions.replaceChildren();
+    // Wait for the restarted server with the new version (up to 3 minutes).
+    const started = Date.now();
+    const poll = async () => {
+      try {
+        const s = await api("GET", "/api/status");
+        if (s.version !== from) {
+          toast(`Medusa ${s.version} is installed`);
+          setTimeout(() => location.reload(), 800);
+          return;
+        }
+      } catch {
+        // Restarting: not reachable for a moment.
+      }
+      if (Date.now() - started < 180000) setTimeout(poll, 2000);
+      else {
+        info.replaceChildren(
+          h("p", { class: "notice warn" }, "The update did not finish in time. Details are in ~/.medusa/logs/update.log; you can also run `medusa update` in a terminal."),
+        );
+        render();
+      }
+    };
+    setTimeout(poll, 3000);
+  }
+  render();
+  return h(
+    "section",
+    { class: "panel", id: "updates" },
+    h("h2", { class: "panel-title" }, "Updates"),
+    info,
+    actions,
+    h("p", { class: "muted small" }, "In a terminal: ", h("code", {}, "medusa update"), "."),
+  );
+}
 
 async function viewSettings() {
   const config = await api("GET", "/api/settings");
@@ -2367,7 +2500,7 @@ async function viewSettings() {
         h(
           "small",
           {},
-          "One per line: JIRA fields that hold people, as named in JIRA (e.g. PdM Lead) or by id (e.g. customfield_10042). Assignee and reporter are always included. Test connection shows which fields were found.",
+          "One per line: JIRA fields that hold people, as named in JIRA (e.g. PdM Lead) or by id (e.g. customfield_10042). The assignee is always included. Test connection shows which fields were found.",
         ),
       ),
       h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testJira }, "Test connection")),
@@ -2429,7 +2562,13 @@ async function viewSettings() {
         slackTokenEnv,
         h("small", {}, "Optional, comma-separated variable names (define them in ~/.medusa/medusa.env). If set, only these tokens are used."),
       ),
-      h("label", {}, "Check monitored links every (minutes)", slackMinutes),
+      h(
+        "label",
+        {},
+        "Check monitored links every (minutes)",
+        slackMinutes,
+        h("small", {}, "Or check a link right away with its ↻ button."),
+      ),
       h("label", {}, "Todo reactions", slackReactions, h("small", {}, "Comma-separated reaction names without colons, e.g. eyes. Messages you react to with one of these become todos.")),
       h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: loadSlackWorkspaces }, "Check tokens again")),
     ),
@@ -2462,7 +2601,7 @@ async function viewSettings() {
         ? null
         : h("div", { class: "notice" }, "Choose the folder where Medusa should keep your projects. They are stored as plain Markdown, so pointing it into your Obsidian vault works great."),
       form,
-      h("p", { class: "muted small" }, `Medusa ${st.version}`),
+      updatesPanel(),
     ),
   );
 }

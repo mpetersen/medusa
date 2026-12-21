@@ -12,6 +12,7 @@ mod service;
 mod slack;
 mod store;
 mod todos;
+mod update;
 mod wiki;
 
 use std::io::Write;
@@ -29,6 +30,7 @@ Usage: medusa <command>
 Commands:
   start       Start Medusa in the background
   stop        Stop the running Medusa instance
+  update      Update to the latest release (--force: reinstall anyway)
   uninstall   Remove Medusa (your project files are kept)
 
 Advanced:
@@ -58,6 +60,7 @@ fn real_main() -> Result<()> {
         Some("uninstall") => uninstall(&home, args.iter().any(|a| a == "--yes" || a == "-y")),
         Some("serve") => serve(home),
         Some("install") => install(&home, args.iter().any(|a| a == "--no-start")),
+        Some("update") => update(&home, args.iter().any(|a| a == "--force")),
         Some("version" | "--version" | "-V") => {
             println!("medusa {}", server::VERSION);
             Ok(())
@@ -105,6 +108,29 @@ fn serve(home: MedusaHome) -> Result<()> {
 
 /// Loads `KEY=value` lines from `~/.medusa/medusa.env` without overriding
 /// variables that are already set. Must run before any threads are spawned.
+/// Checks for a newer release and runs the installer (like the first
+/// installation: download `install.sh`, which replaces the binary and
+/// restarts the service).
+fn update(home: &MedusaHome, force: bool) -> Result<()> {
+    let current = server::VERSION;
+    println!("Medusa {current}: checking for updates…");
+    let info = update::check(current, 0);
+    if !info.error.is_empty() {
+        if !force {
+            bail!("{} (use --force to run the installer anyway)", info.error);
+        }
+        println!("Could not check ({}); updating anyway.", info.error);
+    } else if !info.available && !force {
+        println!("Medusa is up to date (latest release: {}).", info.latest);
+        return Ok(());
+    } else if info.available {
+        println!("Updating to {}…", info.latest);
+    } else {
+        println!("Reinstalling {}…", info.latest);
+    }
+    update::run_in_terminal(home)
+}
+
 fn load_env_file(home: &MedusaHome) {
     for (key, value) in paths::read_env_file(&home.env_file()) {
         if std::env::var_os(&key).is_none() {

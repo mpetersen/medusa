@@ -100,11 +100,12 @@ pub struct State {
     pub threads: BTreeMap<String, Thread>,
     /// Per link URL: messages (ts) already turned into todos, with the time
     /// they were added (unix milliseconds). They are not added again, even if
-    /// the todo was deleted — until the link itself is removed.
+    /// the todo was deleted — until the link itself is removed, or (for
+    /// reactions) until you remove your reaction and add it again.
     pub handled_by_link: BTreeMap<String, BTreeMap<String, u64>>,
-    /// Earlier versions: handled messages of all links. Only used for links
-    /// that were known then (those with data in `threads`).
-    pub handled: BTreeMap<String, u64>,
+    /// Per link URL: the handled messages that became todos because of your
+    /// reaction.
+    pub by_reaction: BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl State {
@@ -118,13 +119,35 @@ impl State {
         self.handled_by_link
             .get(url)
             .and_then(|h| h.get(ts))
-            .or_else(|| {
-                self.threads
-                    .contains_key(url)
-                    .then(|| self.handled.get(ts))
-                    .flatten()
-            })
             .copied()
+    }
+
+    /// Records that a message became a todo because of your reaction.
+    pub fn mark_reacted(&mut self, url: &str, ts: &str) {
+        self.by_reaction
+            .entry(url.to_string())
+            .or_default()
+            .insert(ts.to_string());
+    }
+
+    /// Forgets reaction todos whose reaction is gone (`reacted`: the messages
+    /// that carry one of your todo reactions now), so that reacting again
+    /// creates a new todo.
+    pub fn forget_removed_reactions(&mut self, url: &str, reacted: &[String]) {
+        let Some(set) = self.by_reaction.get_mut(url) else {
+            return;
+        };
+        let gone: Vec<String> = set
+            .iter()
+            .filter(|ts| !reacted.contains(ts))
+            .cloned()
+            .collect();
+        for ts in gone {
+            set.remove(&ts);
+            if let Some(handled) = self.handled_by_link.get_mut(url) {
+                handled.remove(&ts);
+            }
+        }
     }
 
     pub fn mark_handled(&mut self, url: &str, ts: &str, at: u64) {
@@ -141,6 +164,8 @@ impl State {
         self.threads
             .retain(|url, _| existing.contains(url.as_str()));
         self.handled_by_link
+            .retain(|url, _| existing.contains(url.as_str()));
+        self.by_reaction
             .retain(|url, _| existing.contains(url.as_str()));
         before != (self.threads.len(), self.handled_by_link.len())
     }
@@ -582,8 +607,15 @@ impl Client {
     /// needs `reactions:read`). Items look like
     /// `{"type": "message", "channel": "C…", "message": {…}}`.
     fn my_reactions(&self) -> Result<&[Value], String> {
-        let result = self.my_reactions.get_or_init(|| {
-            match self.reactions_in(None) {
+        self.my_reactions
+            .get_or_init(|| self.load_reactions(3))
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    fn load_reactions(&self, pages: usize) -> Result<Vec<Value>, String> {
+        {
+            match self.reactions_in(None, pages) {
                 Ok(items) => Ok(items),
                 // Enterprise Grid organization tokens need the workspace:
                 // read the reactions in each workspace of the organization.
@@ -594,7 +626,7 @@ impl Client {
                     let mut items = Vec::new();
                     let mut errors = Vec::new();
                     for team in teams.iter().take(20) {
-                        match self.reactions_in(Some(team)) {
+                        match self.reactions_in(Some(team), pages) {
                             Ok(found) => items.extend(found),
                             Err(e) => errors.push(format!("{team}: {e:#}")),
                         }
@@ -606,15 +638,14 @@ impl Client {
                 }
                 Err(e) => Err(format!("{e:#}")),
             }
-        });
-        result.as_deref().map_err(Clone::clone)
+        }
     }
 
-    /// `reactions.list` (up to 300 items), optionally for one workspace.
-    fn reactions_in(&self, team: Option<&str>) -> Result<Vec<Value>> {
+    /// `reactions.list` (100 items per page), optionally for one workspace.
+    fn reactions_in(&self, team: Option<&str>, pages: usize) -> Result<Vec<Value>> {
         let mut items = Vec::new();
         let mut cursor = String::new();
-        for page in 0..3 {
+        for page in 0..pages {
             let mut params = vec![("full", "true"), ("limit", "100")];
             if let Some(team) = team {
                 params.push(("team_id", team));
@@ -815,13 +846,15 @@ pub struct Fetched {
     pub todo_messages: Vec<TodoMessage>,
     /// Starters, posters, members.
     pub people: Vec<User>,
+    /// Messages in the link that carry one of your todo reactions now.
+    pub reacted: Vec<String>,
+    /// Whether your reactions could be read (else `reacted` is incomplete).
+    pub reactions_readable: bool,
 }
 
-/// Whether a message should become a todo for `me`.
-fn wants_todo(message: &Value, me: &str, reactions: &[String]) -> bool {
-    let raw = message["text"].as_str().unwrap_or_default();
-    let mentioned = raw.contains(&format!("<@{me}>")) || raw.contains(&format!("<@{me}|"));
-    let reacted = message["reactions"].as_array().is_some_and(|rs| {
+/// Whether one of my todo reactions is on a message.
+fn has_my_reaction(message: &Value, me: &str, reactions: &[String]) -> bool {
+    message["reactions"].as_array().is_some_and(|rs| {
         rs.iter().any(|r| {
             let name = r["name"].as_str().unwrap_or_default();
             let mine = r["users"]
@@ -829,7 +862,14 @@ fn wants_todo(message: &Value, me: &str, reactions: &[String]) -> bool {
                 .is_some_and(|us| us.iter().any(|u| u.as_str() == Some(me)));
             mine && reactions.iter().any(|w| w.trim().trim_matches(':') == name)
         })
-    });
+    })
+}
+
+/// Whether a message should become a todo for `me`.
+fn wants_todo(message: &Value, me: &str, reactions: &[String]) -> bool {
+    let raw = message["text"].as_str().unwrap_or_default();
+    let mentioned = raw.contains(&format!("<@{me}>")) || raw.contains(&format!("<@{me}|"));
+    let reacted = has_my_reaction(message, me, reactions);
     let own = message["user"].as_str() == Some(me);
     (mentioned && !own) || reacted
 }
@@ -852,6 +892,8 @@ struct Walk<'a> {
     monitor: bool,
     people: Vec<User>,
     todos: Vec<TodoMessage>,
+    /// Messages with one of my todo reactions.
+    reacted: Vec<String>,
     last_activity: u64,
 }
 
@@ -869,7 +911,16 @@ impl Walk<'_> {
         if let Some(p) = &poster {
             self.person(p);
         }
-        if !self.monitor || !wants_todo(m, &self.ws.me.user_id, self.reactions) {
+        if self.monitor
+            && has_my_reaction(m, &self.ws.me.user_id, self.reactions)
+            && !self.reacted.iter().any(|r| r == ts)
+        {
+            self.reacted.push(ts.to_string());
+        }
+        if !self.monitor
+            || !wants_todo(m, &self.ws.me.user_id, self.reactions)
+            || self.todos.iter().any(|t| t.ts == ts)
+        {
             return;
         }
         let body = plain_text(
@@ -966,6 +1017,7 @@ fn fetch_with(
         monitor,
         people: Vec::new(),
         todos: Vec::new(),
+        reacted: Vec::new(),
         last_activity: 0,
     };
     let mut thread = Thread {
@@ -1081,31 +1133,31 @@ fn fetch_with(
     }
     // Todo reactions can be added to messages of any age, which the checks
     // above (new messages only, for conversations) miss.
+    let mut reactions_readable = true;
     if monitor {
         let items = match ws.client.my_reactions() {
             Ok(items) => items,
             Err(e) => {
                 thread.reactions_error = e;
+                reactions_readable = false;
                 &[]
             }
         };
         for item in items {
             let m = &item["message"];
             let ts = m["ts"].as_str().unwrap_or_default();
-            let in_link = item["channel"].as_str() == Some(r.channel.as_str())
-                && match &r.thread_ts {
-                    Some(thread_ts) => {
-                        ts == thread_ts || m["thread_ts"].as_str() == Some(thread_ts.as_str())
-                    }
-                    None => true,
-                };
-            if item["type"].as_str() != Some("message") || !in_link {
+            if !reaction_in_link(item, r) {
                 continue;
             }
             if wants_todo(m, &ws.me.user_id, reactions) {
                 thread.reaction_matches += 1;
             }
             if walk.todos.iter().any(|t| t.ts == ts) {
+                if has_my_reaction(m, &ws.me.user_id, reactions)
+                    && !walk.reacted.iter().any(|r| r == ts)
+                {
+                    walk.reacted.push(ts.to_string());
+                }
                 continue;
             }
             let thread_ts = m["thread_ts"].as_str().unwrap_or_default().to_string();
@@ -1121,7 +1173,24 @@ fn fetch_with(
         thread,
         todo_messages: walk.todos,
         people: walk.people,
+        reacted: walk.reacted,
+        reactions_readable,
     })
+}
+
+/// Whether an item of `reactions.list` is a message of the linked
+/// conversation or thread.
+fn reaction_in_link(item: &Value, r: &LinkRef) -> bool {
+    let m = &item["message"];
+    let ts = m["ts"].as_str().unwrap_or_default();
+    item["type"].as_str() == Some("message")
+        && item["channel"].as_str() == Some(r.channel.as_str())
+        && match &r.thread_ts {
+            Some(thread_ts) => {
+                ts == thread_ts || m["thread_ts"].as_str() == Some(thread_ts.as_str())
+            }
+            None => true,
+        }
 }
 
 /// Fetches a link: with the token of its workspace, else (e.g. Enterprise
@@ -1342,17 +1411,27 @@ mod tests {
         state.mark_handled(a, "1.1", 5);
         assert!(state.is_handled(a, "1.1"));
         assert!(!state.is_handled(b, "1.1"));
-        // Legacy (global) entries apply to links known at that time only.
-        state.handled.insert("2.2".into(), 7);
-        state.threads.insert(a.into(), Thread::default());
-        assert_eq!(state.added_at(a, "2.2"), Some(7));
-        assert!(!state.is_handled(b, "2.2"));
         // Removing the link forgets it: added again, it starts fresh.
         let existing: std::collections::HashSet<&str> = [b].into_iter().collect();
         assert!(state.forget_except(&existing));
         assert!(!state.is_handled(a, "1.1"));
-        assert!(!state.is_handled(a, "2.2"));
         assert!(!state.forget_except(&existing));
+    }
+
+    #[test]
+    fn removed_reactions_are_forgotten() {
+        let mut state = State::default();
+        let url = "https://acme.slack.com/archives/D1";
+        state.mark_handled(url, "1.1", 5); // from a reaction
+        state.mark_reacted(url, "1.1");
+        state.mark_handled(url, "2.2", 5); // from a mention
+        // Reaction still there: stays handled (a deleted todo stays deleted).
+        state.forget_removed_reactions(url, &["1.1".to_string()]);
+        assert!(state.is_handled(url, "1.1"));
+        // Reaction removed: forgotten, so reacting again creates a todo.
+        state.forget_removed_reactions(url, &[]);
+        assert!(!state.is_handled(url, "1.1"));
+        assert!(state.is_handled(url, "2.2"));
     }
 
     #[test]
