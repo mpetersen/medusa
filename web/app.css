@@ -153,6 +153,9 @@ select { cursor: pointer; }
 .button:hover { text-decoration: none; background: var(--hover); }
 .button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); box-shadow: var(--shadow); }
 .button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.button.danger { color: var(--error-text); }
+.button.danger:hover { background: var(--error); border-color: var(--error-text); }
+.path-code { overflow-wrap: anywhere; }
 .link-button {
   background: none; border: 0; color: var(--accent-text); cursor: pointer; font: inherit; font-weight: 500;
   padding: 0.35rem 0.5rem; border-radius: var(--radius-sm);
@@ -603,8 +606,16 @@ a.item-sub:hover { color: var(--accent-text); }
 .item:hover > .drag-handle, .todo:hover > .drag-handle { opacity: 1; }
 @media (hover: none) { .drag-handle { opacity: 1; } }
 li.dragging { opacity: 0.45; }
-li.drop-before { box-shadow: inset 0 2px 0 var(--accent) !important; }
-li.drop-after { box-shadow: inset 0 -2px 0 var(--accent) !important; }
+li.drag-hidden { display: none !important; }
+/* Projects dragged onto a group (overview). */
+.card.dragging { opacity: 0.45; }
+.dragging-project .project-drop-target { outline: 2px dashed var(--border-strong); outline-offset: -2px; border-radius: var(--radius-sm); }
+.dragging-project .project-drop-target.drop-over { outline-color: var(--accent); background: var(--accent-soft); }
+/* Where a dragged row will go. */
+li.drop-placeholder {
+  list-style: none; box-sizing: border-box; margin: 0.15rem 0;
+  border: 2px dashed var(--accent); border-radius: var(--radius-sm); background: var(--accent-soft);
+}
 
 /* --- Slack ------------------------------------------------------------------------ */
 

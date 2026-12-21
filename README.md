@@ -714,14 +714,20 @@ Main views:
 - **Dashboard** — projects needing attention, open todos, upcoming meetings,
   pending check-ins.
 - **Projects** — tree view by folder, filter by tag and status, full-text
-  search.
+  search. Drag a project card onto a group (in the sidebar or a group
+  heading) to move it there; onto "All projects" to take it out of its
+  group. The project folder is moved accordingly.
 - **Project detail** — description, people, links with live JIRA/Slack info,
   dates, meetings, todos, check-in history. Every field is edited in place:
   click it, change it, and it is saved when you press Enter or click
   elsewhere (Esc cancels). Links (within their kind), people and todos are
-  reordered by drag and drop (grip on the left; ↑/↓ on a focused grip);
+  reordered by drag and drop (grip on the left; ↑/↓ on a focused grip;
+  a dashed box shows where the row will go);
   dates are always chronological, projects and groups alphabetical.
-  Archived projects are read-only. "Open in Obsidian" opens the project's
+  Archived projects are read-only; they can be deleted ("Delete…"), which
+  moves the project folder with everything in it to the system trash
+  (Linux: the desktop's trash, restorable from the file manager; macOS:
+  `~/.Trash`). "Open in Obsidian" opens the project's
   `project.md` in Obsidian (can be turned off in Settings → Storage).
 - **Todos** — all todos across projects.
 - **Archive** — archived projects.

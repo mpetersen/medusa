@@ -139,6 +139,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/project", get(get_project).put(update_project))
         .route("/api/project/archive", post(archive_project))
         .route("/api/project/unarchive", post(unarchive_project))
+        .route("/api/project/move", post(move_project))
+        .route("/api/project/delete", post(delete_project))
         .route(
             "/api/project/meetings",
             post(import_meetings).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
@@ -829,6 +831,53 @@ async fn archive_project(
     Ok(annotate(&state, project).await)
 }
 
+#[derive(Deserialize)]
+struct MoveBody {
+    #[serde(default)]
+    group: String,
+}
+
+/// Moves a project to another group (drag and drop on the overview).
+async fn move_project(
+    State(state): State<Shared>,
+    Query(q): Query<IdQuery>,
+    Json(body): Json<MoveBody>,
+) -> ApiResult<Project> {
+    let _guard = state.write_lock.lock().await;
+    let project = store(&state).await?.move_to_group(&q.id, &body.group)?;
+    Ok(annotate(&state, project).await)
+}
+
+#[derive(Serialize)]
+struct Deleted {
+    /// Where the project folder is now (in the trash).
+    trashed_to: String,
+}
+
+/// Deletes an archived project by moving its folder to the system trash.
+async fn delete_project(
+    State(state): State<Shared>,
+    Query(q): Query<IdQuery>,
+) -> Result<Json<Deleted>, ApiError> {
+    let _guard = state.write_lock.lock().await;
+    let store = store(&state).await?;
+    let id = q.id.clone();
+    let worker = store.clone();
+    let moved = tokio::task::spawn_blocking(move || {
+        worker.delete_project(&id, crate::trash::move_to_trash)
+    })
+    .await??;
+    crate::log::info(
+        "store",
+        &format!("deleted {}: moved to {}", q.id, moved.display()),
+    );
+    // Its Slack links start fresh if they are added again.
+    forget_removed_slack_links(&state, &store).await;
+    Ok(Json(Deleted {
+        trashed_to: moved.display().to_string(),
+    }))
+}
+
 async fn unarchive_project(
     State(state): State<Shared>,
     Query(q): Query<IdQuery>,
@@ -1468,8 +1517,20 @@ async fn remove_slack_token(
 /// Checks GitHub for a newer version now.
 async fn check_update(State(state): State<Shared>) -> ApiResult<update::Info> {
     let info = tokio::task::spawn_blocking(|| update::check(VERSION, now_secs())).await?;
-    *state.update.write().await = info.clone();
-    Ok(Json(info))
+    Ok(Json(store_update_info(&state, info).await))
+}
+
+/// Stores the result of a check. A failed check keeps the last known
+/// release (and its "update available"), with the error added.
+async fn store_update_info(state: &AppState, mut info: update::Info) -> update::Info {
+    let mut current = state.update.write().await;
+    if !info.error.is_empty() && !current.latest.is_empty() {
+        info.latest = current.latest.clone();
+        info.url = current.url.clone();
+        info.available = update::is_newer(&info.latest, VERSION);
+    }
+    *current = info.clone();
+    info
 }
 
 /// Starts the installer in the background; it replaces the binary and
@@ -1489,7 +1550,7 @@ async fn update_check_loop(state: Shared) {
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
         if let Ok(info) = tokio::task::spawn_blocking(|| update::check(VERSION, now_secs())).await {
-            *state.update.write().await = info;
+            store_update_info(&state, info).await;
         }
         tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
     }

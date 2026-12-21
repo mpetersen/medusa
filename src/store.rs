@@ -681,6 +681,52 @@ impl Store {
         meetings::attachment_path(&self.dir_of(id), name)
     }
 
+    /// Moves an active project to another group (`""`: no group).
+    pub fn move_to_group(&self, id: &str, group: &str) -> Result<Project> {
+        let group = group.trim().trim_matches('/');
+        let current = self.load(id)?;
+        if current.archived {
+            return Err(invalid(
+                "archived projects cannot be moved; unarchive them first",
+            ));
+        }
+        if group == current.group {
+            return Ok(current);
+        }
+        if !group.is_empty() {
+            validate_rel(group, "group")?;
+            if self.is_archived_id(group) {
+                return Err(invalid("use archive to move a project into the archive"));
+            }
+        }
+        let name = id.rsplit('/').next().unwrap_or(id).to_string();
+        let new_id = join_rel(group, &name);
+        self.move_dir(id, &new_id)?;
+        // Don't leave the old group behind when the project was its last content.
+        self.prune_empty_groups(&current.group, group);
+        self.load(&new_id)
+    }
+
+    /// Deletes an archived project: its folder (with everything in it) is
+    /// moved by `trash` (to the system trash), which returns where it went.
+    pub fn delete_project(
+        &self,
+        id: &str,
+        trash: impl FnOnce(&Path) -> Result<PathBuf>,
+    ) -> Result<PathBuf> {
+        let project = self.load(id)?;
+        if !project.archived {
+            return Err(invalid(
+                "only archived projects can be deleted; archive it first",
+            ));
+        }
+        let moved = trash(&self.dir_of(id))?;
+        // Don't leave empty groups behind in the archive.
+        let parent = id.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        self.prune_empty_groups(parent, "");
+        Ok(moved)
+    }
+
     /// Moves a project into the archive folder, keeping its group path.
     pub fn archive(&self, id: &str) -> Result<Project> {
         let project = self.load(id)?;
@@ -2251,6 +2297,51 @@ ATTENDEE;CN=John Smith:mailto:john@example.com\r\nDESCRIPTION:Agenda\r\nEND:VEVE
                 .extra
                 .contains(&("slack".into(), "1700000000.000100".into()))
         );
+    }
+
+    #[test]
+    fn move_projects_between_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.create(input("Auth", "Platform")).unwrap();
+        s.create(input("Other", "Customer")).unwrap();
+        let p = s.move_to_group("Platform/Auth", "Customer/ACME").unwrap();
+        assert_eq!(
+            (p.id.as_str(), p.group.as_str()),
+            ("Customer/ACME/Auth", "Customer/ACME")
+        );
+        // The emptied group is removed.
+        assert!(!dir.path().join("Platform").exists());
+        let p = s.move_to_group(&p.id, "").unwrap();
+        assert_eq!((p.id.as_str(), p.group.as_str()), ("Auth", ""));
+        assert_eq!(s.move_to_group("Auth", "").unwrap().id, "Auth");
+        // Not into another project, the archive, or onto an existing project.
+        assert!(s.move_to_group("Auth", "Customer/Other").is_err());
+        assert!(s.move_to_group("Auth", "_Archive").is_err());
+        s.create(input("Auth", "Customer")).unwrap();
+        assert!(s.move_to_group("Auth", "Customer").is_err());
+        assert!(dir.path().join("Auth/project.md").is_file());
+    }
+
+    #[test]
+    fn delete_archived_projects_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.create(input("Auth", "Platform")).unwrap();
+        let trash = dir.path().join("trash");
+        let to_trash = |path: &Path| {
+            std::fs::create_dir_all(&trash).unwrap();
+            let target = trash.join(path.file_name().unwrap());
+            std::fs::rename(path, &target).unwrap();
+            Ok(target)
+        };
+        assert!(s.delete_project("Platform/Auth", to_trash).is_err());
+        let archived = s.archive("Platform/Auth").unwrap();
+        let moved = s.delete_project(&archived.id, to_trash).unwrap();
+        assert!(moved.join("project.md").is_file());
+        assert!(!dir.path().join("_Archive/Platform").exists());
+        assert!(dir.path().join("_Archive").is_dir());
+        assert!(s.delete_project(&archived.id, to_trash).is_err());
     }
 
     #[test]

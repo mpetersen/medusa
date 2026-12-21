@@ -15,6 +15,7 @@ mod service;
 mod slack;
 mod store;
 mod todos;
+mod trash;
 mod update;
 mod wiki;
 

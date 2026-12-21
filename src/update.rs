@@ -14,7 +14,18 @@ use crate::service;
 
 const REPO: &str = "mpetersen/medusa";
 
-/// The latest release (JSON); `MEDUSA_RELEASES_URL` overrides it (tests).
+/// The "latest release" page, which redirects to the release's tag
+/// (`…/releases/tag/v0.1.20`). Unlike the API, it is not rate limited (the
+/// API allows 60 requests an hour per IP address, which a shared office
+/// network uses up). `MEDUSA_RELEASES_PAGE_URL` overrides it (tests).
+fn releases_page_url() -> String {
+    std::env::var("MEDUSA_RELEASES_PAGE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest"))
+}
+
+/// The latest release (JSON, API); `MEDUSA_RELEASES_URL` overrides it (tests).
 fn releases_url() -> String {
     std::env::var("MEDUSA_RELEASES_URL")
         .ok()
@@ -61,7 +72,55 @@ pub fn check(current: &str, now: u64) -> Info {
     }
 }
 
+/// The latest version and its release page: from the redirect of the
+/// release page, else from the API.
 fn latest() -> Result<(String, String)> {
+    match latest_from_page() {
+        Ok(found) => Ok(found),
+        Err(page_error) => latest_from_api().map_err(|api_error| {
+            crate::log::warn(
+                "update",
+                &format!("checking for updates: {page_error:#}; API: {api_error:#}"),
+            );
+            api_error
+        }),
+    }
+}
+
+fn latest_from_page() -> Result<(String, String)> {
+    let response = crate::atlassian::agent_without_redirects()
+        .get(&releases_page_url())
+        .call()
+        .map_err(|e| anyhow!("cannot reach GitHub: {e}"))?;
+    let status = response.status().as_u16();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !(300..400).contains(&status) {
+        bail!("the release page answered with status {status} instead of a redirect");
+    }
+    let tag = tag_from_location(location)
+        .ok_or_else(|| anyhow!("the release page redirects to {location:?}, not to a release"))?;
+    let url = if location.starts_with('/') {
+        format!("https://github.com{location}")
+    } else {
+        location.to_string()
+    };
+    Ok((tag, url))
+}
+
+/// `…/releases/tag/v0.1.20` → `0.1.20`.
+fn tag_from_location(location: &str) -> Option<String> {
+    let (_, tag) = location.split_once("/releases/tag/")?;
+    let tag = tag.split(['?', '#', '/']).next()?.trim();
+    let version = tag.trim_start_matches('v');
+    (!version.is_empty() && version.starts_with(|c: char| c.is_ascii_digit()))
+        .then(|| version.to_string())
+}
+
+fn latest_from_api() -> Result<(String, String)> {
     let agent = crate::atlassian::agent();
     let mut response = agent
         .get(&releases_url())
@@ -71,6 +130,45 @@ fn latest() -> Result<(String, String)> {
     let status = response.status().as_u16();
     if status == 404 {
         bail!("no release published yet");
+    }
+    if status == 403 || status == 429 {
+        let remaining = response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let reset: Option<i64> = response
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        if remaining == "0" {
+            let when = reset
+                .and_then(|r| jiff::Timestamp::from_second(r).ok())
+                .map(|t| {
+                    let dt = t.to_zoned_datetime(jiff::tz::TimeZone::system()).datetime();
+                    format!(" (until {:02}:{:02})", dt.hour(), dt.minute())
+                })
+                .unwrap_or_default();
+            bail!(
+                "GitHub's limit of update checks for your network is used up{when}; Medusa tries again later"
+            );
+        }
+        let message = response
+            .body_mut()
+            .read_json::<Value>()
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        bail!(
+            "GitHub refused the request (status {status}){}",
+            if message.is_empty() {
+                String::new()
+            } else {
+                format!(": {message}")
+            }
+        );
     }
     if !(200..300).contains(&status) {
         bail!("GitHub answered with status {status}");
@@ -195,6 +293,28 @@ pub fn start_detached(home: &MedusaHome) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tags_from_redirects() {
+        assert_eq!(
+            tag_from_location("https://github.com/mpetersen/medusa/releases/tag/v0.1.20")
+                .as_deref(),
+            Some("0.1.20")
+        );
+        assert_eq!(
+            tag_from_location("/mpetersen/medusa/releases/tag/0.2.0?x=1").as_deref(),
+            Some("0.2.0")
+        );
+        // No release yet: GitHub redirects to the list of releases.
+        assert_eq!(
+            tag_from_location("https://github.com/mpetersen/medusa/releases"),
+            None
+        );
+        assert_eq!(
+            tag_from_location("https://github.com/mpetersen/medusa/releases/tag/"),
+            None
+        );
+    }
 
     #[test]
     fn versions() {

@@ -4,6 +4,19 @@
 // Helpers
 // ---------------------------------------------------------------------------
 
+// The DOM's append/prepend/replaceChildren turn null and undefined into the
+// text "null"/"undefined". Like h(), skip them (and false), and flatten
+// arrays, so `cond ? node : null` can be passed everywhere.
+for (const name of ["append", "prepend", "replaceChildren"]) {
+  const original = Element.prototype[name];
+  Element.prototype[name] = function (...nodes) {
+    return original.apply(
+      this,
+      nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false),
+    );
+  };
+}
+
 /** Creates a DOM element. `attrs` may contain `on*` handlers, `class`, etc. */
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -245,28 +258,58 @@ function onPointerOutside(el, fn) {
  * with a `sortItem` (the data item). Rows are dragged by their
  * `.drag-handle`; a focused handle also moves its row with ↑/↓. Nested
  * sortable lists (e.g. the todos of a link) work independently.
+ *
+ * While dragging, the row's place is shown as a dashed, rounded box that
+ * moves between the rows. Its position follows the pointer relative to the
+ * middle of each row (gaps between rows and the list's edges count, too),
+ * and dropping anywhere in the list's container puts the row there.
  * - `canSwap(a, b)`: whether `a` may be placed next to `b` (e.g. same group).
  * - `moved(item, target, after)`: updates the data; the row is moved here.
  */
 function makeSortable(list, { moved, canSwap = () => true }) {
   let dragged = null;
-  let target = null;
+  let placeholder = null;
   const isRow = (li) => li instanceof HTMLElement && li.parentElement === list && li.sortItem != null;
-  // The row of `list` that contains `node` (climbing out of nested lists).
-  const rowOf = (node) => {
-    let li = node instanceof Element ? node.closest("li") : null;
-    while (li && li.parentElement !== list) li = li.parentElement?.closest("li") || null;
-    return isRow(li) ? li : null;
-  };
-  const clear = () => {
-    target?.li.classList.remove("drop-before", "drop-after");
-    target = null;
-  };
+  // Drops just outside the list (e.g. below its last row) count as well:
+  // the container listens while a row is dragged (it is only known then).
+  let zone = null;
+
   const move = (li, other, after) => {
     if (after) other.after(li);
     else other.before(li);
     moved(li.sortItem, other.sortItem, after);
   };
+
+  /** The rows the dragged row may be placed next to, in order. */
+  const candidates = () => [...list.children].filter((li) => isRow(li) && li !== dragged && canSwap(dragged.sortItem, li.sortItem));
+
+  /** Moves the placeholder to where the pointer is. */
+  function place(clientY) {
+    const rows = candidates();
+    if (!rows.length) return;
+    const next = rows.find((li) => {
+      const box = li.getBoundingClientRect();
+      return clientY < box.top + box.height / 2;
+    });
+    if (next) {
+      if (placeholder.nextElementSibling !== next) next.before(placeholder);
+    } else if (rows[rows.length - 1].nextElementSibling !== placeholder) {
+      rows[rows.length - 1].after(placeholder);
+    }
+  }
+
+  function cleanup() {
+    zone?.removeEventListener("dragover", onDragOver);
+    zone?.removeEventListener("drop", onDrop);
+    zone = null;
+    placeholder?.remove();
+    placeholder = null;
+    if (dragged) {
+      dragged.classList.remove("dragging", "drag-hidden");
+      dragged.draggable = false;
+    }
+    dragged = null;
+  }
 
   list.addEventListener("pointerdown", (e) => {
     const handle = e.target instanceof Element ? e.target.closest(".drag-handle") : null;
@@ -284,38 +327,57 @@ function makeSortable(list, { moved, canSwap = () => true }) {
     dragged.classList.add("dragging");
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", "");
+    zone = list.parentElement;
+    zone?.addEventListener("dragover", onDragOver);
+    zone?.addEventListener("drop", onDrop);
+    // A box in the row's place, a bit taller than a one-line row at most.
+    placeholder = h("li", { class: "drop-placeholder", "aria-hidden": "true" });
+    placeholder.style.height = `${Math.max(40, Math.min(dragged.offsetHeight, 64))}px`;
+    // After the browser took the drag image: then the row makes room.
+    requestAnimationFrame(() => {
+      if (!dragged || !placeholder) return;
+      if (!placeholder.isConnected) dragged.before(placeholder);
+      dragged.classList.add("drag-hidden");
+    });
   });
-  list.addEventListener("dragover", (e) => {
-    if (!dragged) return;
-    const li = rowOf(e.target);
-    if (!li || li === dragged || !canSwap(dragged.sortItem, li.sortItem)) {
-      clear();
-      return; // no preventDefault: not a drop target
-    }
+  function onDragOver(e) {
+    if (!dragged || !placeholder) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
-    const box = li.getBoundingClientRect();
-    const after = e.clientY > box.top + box.height / 2;
-    if (target?.li !== li || target.after !== after) {
-      clear();
-      li.classList.add(after ? "drop-after" : "drop-before");
-      target = { li, after };
-    }
-  });
-  list.addEventListener("drop", (e) => {
-    if (!dragged) return;
+    place(e.clientY);
+  }
+  function onDrop(e) {
+    if (!dragged || !placeholder) return;
     e.preventDefault();
     e.stopPropagation();
-    if (target) move(dragged, target.li, target.after);
-  });
-  list.addEventListener("dragend", () => {
-    if (dragged) {
-      dragged.classList.remove("dragging");
-      dragged.draggable = false;
-    }
-    dragged = null;
-    clear();
-  });
+    const li = dragged;
+    // The rows around the placeholder: the row goes before the next one,
+    // else after the previous one.
+    let next = placeholder.nextElementSibling;
+    while (next && (!isRow(next) || next === li)) next = next.nextElementSibling;
+    let prev = placeholder.previousElementSibling;
+    while (prev && (!isRow(prev) || prev === li)) prev = prev.previousElementSibling;
+    const nextOk = !!next && canSwap(li.sortItem, next.sortItem);
+    const prevOk = !!prev && canSwap(li.sortItem, prev.sortItem);
+    cleanup(); // the row is back in its old place
+    const rowAfter = (x) => {
+      let n = x.nextElementSibling;
+      while (n && !isRow(n)) n = n.nextElementSibling;
+      return n;
+    };
+    const rowBefore = (x) => {
+      let n = x.previousElementSibling;
+      while (n && !isRow(n)) n = n.previousElementSibling;
+      return n;
+    };
+    // Dropped where it was: nothing to do.
+    if (nextOk ? rowAfter(li) === next : prevOk && rowBefore(li) === prev) return;
+    if (nextOk) move(li, next, false);
+    else if (prevOk) move(li, prev, true);
+  }
+  list.addEventListener("dragover", onDragOver);
+  list.addEventListener("drop", onDrop);
+  list.addEventListener("dragend", cleanup);
   list.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
     const handle = e.target instanceof Element ? e.target.closest(".drag-handle") : null;
@@ -332,7 +394,6 @@ function makeSortable(list, { moved, canSwap = () => true }) {
   });
 }
 
-/** The grip to drag a row by (see `makeSortable`). */
 function dragHandle(noun) {
   // A span, not a button: Firefox does not start drags on buttons.
   return h(
@@ -878,21 +939,76 @@ async function viewProjects() {
   }
 
   function groupButton(g, label, n) {
-    return h(
-      "button",
-      {
-        type: "button",
-        class: `group ${f.group === g ? "selected" : ""}`,
-        title: g || "All projects",
-        onclick: () => {
-          f.group = g;
-          renderSidebar();
-          renderList();
+    return projectDropTarget(
+      h(
+        "button",
+        {
+          type: "button",
+          class: `group ${f.group === g ? "selected" : ""}`,
+          title: g || "All projects (drop a project here to take it out of its group)",
+          onclick: () => {
+            f.group = g;
+            renderSidebar();
+            renderList();
+          },
         },
-      },
-      h("span", { class: "group-name" }, label),
-      h("span", { class: "count" }, n),
+        h("span", { class: "group-name" }, label),
+        h("span", { class: "count" }, n),
+      ),
+      g,
     );
+  }
+
+  // --- Moving projects to another group by drag and drop ---------------------
+
+  const PROJECT_TYPE = "application/x-medusa-project";
+  const isProjectDrag = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes(PROJECT_TYPE);
+
+  /** A card that can be dragged onto a group. */
+  function draggableCard(card, p) {
+    card.draggable = true;
+    card.addEventListener("dragstart", (e) => {
+      e.dataTransfer.setData(PROJECT_TYPE, p.id);
+      e.dataTransfer.effectAllowed = "move";
+      card.classList.add("dragging");
+      document.body.classList.add("dragging-project");
+    });
+    card.addEventListener("dragend", () => {
+      card.classList.remove("dragging");
+      document.body.classList.remove("dragging-project");
+      for (const el of document.querySelectorAll(".project-drop-target.drop-over")) el.classList.remove("drop-over");
+    });
+    return card;
+  }
+
+  /** An element that takes dropped projects into `group` ("" for no group). */
+  function projectDropTarget(el, group) {
+    el.classList.add("project-drop-target");
+    el.addEventListener("dragover", (e) => {
+      if (!isProjectDrag(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      el.classList.add("drop-over");
+    });
+    el.addEventListener("dragleave", (e) => {
+      if (!el.contains(e.relatedTarget)) el.classList.remove("drop-over");
+    });
+    el.addEventListener("drop", async (e) => {
+      if (!isProjectDrag(e)) return;
+      e.preventDefault();
+      el.classList.remove("drop-over");
+      const id = e.dataTransfer.getData(PROJECT_TYPE);
+      const project = active.find((x) => x.id === id);
+      if (!project || project.group === group) return;
+      try {
+        await api("POST", `/api/project/move?id=${enc(id)}`, { group });
+        toast(`Moved "${project.title}" to ${group ? group.split("/").join(" › ") : "no group"}`);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      route();
+    });
+    return el;
   }
 
   function statusButton(st, label, n) {
@@ -934,8 +1050,11 @@ async function viewProjects() {
             h(
               "section",
               { class: "group-section" },
-              h("h2", { class: "section-title" }, h("span", { class: "section-name" }, g || "Ungrouped"), h("span", { class: "pill-count" }, ps.length)),
-              h("div", { class: "cards" }, ps.map((p) => projectCard(p, toggleTag))),
+              projectDropTarget(
+                h("h2", { class: "section-title" }, h("span", { class: "section-name" }, g || "Ungrouped"), h("span", { class: "pill-count" }, ps.length)),
+                g,
+              ),
+              h("div", { class: "cards" }, ps.map((p) => draggableCard(projectCard(p, toggleTag), p))),
             ),
           )
         : [
@@ -2762,6 +2881,39 @@ async function viewProject(id) {
     );
   }
 
+  /** Archived projects: delete (the folder goes to the system trash). */
+  function deleteButton() {
+    return h(
+      "button",
+      {
+        type: "button",
+        class: "button danger",
+        onclick: async () => {
+          const folder = `${st.root}/${p.id}`;
+          const ok = await choose({
+            title: `Delete "${p.title}"?`,
+            body: [
+              h("p", {}, "The project folder is moved to the trash, with everything in it (project.md, attachments and any other files):"),
+              h("p", {}, h("code", { class: "path-code" }, folder)),
+              h("p", { class: "muted small" }, "You can restore it from the trash."),
+            ],
+            choices: [{ label: "Move to trash", value: true, primary: true }],
+          });
+          if (!ok) return;
+          try {
+            await chain;
+            const r = await api("POST", `/api/project/delete?id=${enc(currentId)}`, {});
+            toast(`"${p.title}" was moved to the trash (${r.trashed_to})`);
+            location.hash = "#/archive";
+          } catch (e) {
+            toast(e.message, "error");
+          }
+        },
+      },
+      "Delete…",
+    );
+  }
+
   const panel = (title, ...body) => h("section", { class: "panel reveal-scope" }, h("h2", { class: "panel-title" }, title), ...body);
 
   function render() {
@@ -2805,6 +2957,7 @@ async function viewProject(id) {
                 )
               : null,
             archiveButton(),
+            p.archived ? deleteButton() : null,
           ),
           readOnly ? h("p", { class: "notice small" }, "Archived projects are read-only. Unarchive to make changes.") : null,
         ),
@@ -2886,9 +3039,8 @@ function updatesPanel() {
     const u = state.status.update || {};
     info.replaceChildren(
       h("p", {}, "Installed: ", h("strong", {}, `Medusa ${state.status.version}`)),
-      u.error
-        ? h("p", { class: "notice warn small" }, `Could not check for updates: ${u.error}`)
-        : u.latest
+      u.error ? h("p", { class: "notice warn small" }, `Last check failed: ${u.error}`) : null,
+      u.latest
           ? h(
               "p",
               {},
@@ -2896,7 +3048,9 @@ function updatesPanel() {
               u.url ? externalLink(u.url, u.latest) : u.latest,
               u.available ? h("span", { class: "badge update" }, "update available") : h("span", { class: "muted" }, " — up to date"),
             )
-          : h("p", { class: "muted" }, "Not checked yet."),
+          : u.error
+            ? null
+            : h("p", { class: "muted" }, "Not checked yet."),
       u.checked_at ? h("p", { class: "muted small" }, `Checked ${relativeTime(u.checked_at)}. Medusa checks twice a day.`) : null,
     );
     actions.replaceChildren(

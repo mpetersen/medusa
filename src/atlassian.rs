@@ -284,6 +284,20 @@ fn error_message(body: &str) -> Vec<String> {
 
 /// An HTTP agent using the system's certificate store (so company CAs work).
 pub fn agent() -> ureq::Agent {
+    config().build().into()
+}
+
+/// Like [`agent`], but redirects are returned instead of followed (e.g. to
+/// read where GitHub's "latest release" page points to).
+pub fn agent_without_redirects() -> ureq::Agent {
+    config()
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build()
+        .into()
+}
+
+fn config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     use ureq::tls::{Certificate, RootCerts, TlsConfig};
     let native = rustls_native_certs::load_native_certs();
     let certs: Vec<Certificate<'static>> = native
@@ -305,8 +319,6 @@ pub fn agent() -> ureq::Agent {
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(20)))
         .user_agent(format!("medusa/{}", crate::server::VERSION))
-        .build()
-        .into()
 }
 
 pub fn text(v: &Value, path: &[&str]) -> String {
