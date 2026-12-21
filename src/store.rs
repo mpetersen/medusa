@@ -222,6 +222,10 @@ pub struct TodoDto {
     /// The Slack message (ts) the todo was created from, if any.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub slack: String,
+    /// Slack todos: why the message became a todo, `mention` or `reaction`
+    /// (output only; the `via` attribute, else known from the Slack state).
+    #[serde(default, skip_deserializing, skip_serializing_if = "String::is_empty")]
+    pub via: String,
 }
 
 /// Fields editable through the web UI. Everything else in `project.md` is kept.
@@ -1331,6 +1335,12 @@ fn todo_dto(t: Todo) -> TodoDto {
         .find(|(k, _)| k == "slack")
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
+    let via = t
+        .extra
+        .iter()
+        .find(|(k, _)| k == "via")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
     TodoDto {
         text: t.text,
         done: t.done,
@@ -1338,6 +1348,7 @@ fn todo_dto(t: Todo) -> TodoDto {
         created: t.created,
         completed: t.completed,
         slack,
+        via,
     }
 }
 
@@ -2214,6 +2225,32 @@ ATTENDEE;CN=John Smith:mailto:john@example.com\r\nDESCRIPTION:Agenda\r\nEND:VEVE
             ..Default::default()
         }]);
         assert!(s.update("X", bad).is_err());
+    }
+
+    #[test]
+    fn slack_todo_source_is_exposed_and_kept() {
+        let todo = crate::todos::parse_todo(
+            "[ ] Reply (created: 2026-12-01, slack: 1700000000.000100, via: mention)",
+        );
+        let dto = todo_dto(todo.clone());
+        assert_eq!(
+            (dto.slack.as_str(), dto.via.as_str()),
+            ("1700000000.000100", "mention")
+        );
+        // Saving from the UI (which does not send `via`) keeps the attribute.
+        let merged = merge_todos(
+            &[TodoDto {
+                via: String::new(),
+                ..dto
+            }],
+            &[todo],
+        );
+        assert!(merged[0].extra.contains(&("via".into(), "mention".into())));
+        assert!(
+            merged[0]
+                .extra
+                .contains(&("slack".into(), "1700000000.000100".into()))
+        );
     }
 
     #[test]

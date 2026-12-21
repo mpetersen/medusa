@@ -473,6 +473,8 @@ a.item-sub:hover { color: var(--accent-text); }
 }
 .field.static .static-value { font-size: var(--fs-body); font-weight: normal; color: var(--text); padding: 0.45rem 0.1rem; }
 .add-todo { font-size: var(--fs-body); padding: 0.15rem 0.4rem; margin-left: -0.4rem; }
+.todo-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.75rem; }
+.old-todos { font-size: var(--fs-small); color: var(--muted); padding: 0.15rem 0.4rem; }
 .project-todos .todo-list { margin-top: 0; }
 .project-todos .add-todo { margin-left: -0.3rem; }
 .project-todos .empty-row { margin: 0; }

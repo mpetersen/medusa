@@ -399,11 +399,22 @@ function todayIso() {
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
 }
 
+/**
+ * Whether a todo is hidden by default (Settings): done ones some days after
+ * they were done, and Slack todos from @-mentions when their message is old.
+ */
+function isOldTodo(t) {
+  const st = state.status || {};
+  const after = (days, iso) => days > 0 && !!iso && daysUntil(iso) <= -days;
+  if (t.done && after(st.hide_done_after_days ?? 14, t.completed)) return true;
+  return t.via === "mention" && after(st.hide_mentions_after_days ?? 14, t.created);
+}
+
 /** Open todos of a project (its own, its links' and its meetings'), with overdue and due-soon ones. */
 function todoStats(p) {
   const open = [p.todos || [], ...p.links.map((l) => l.todos || []), ...(p.meetings || []).map((m) => m.todos || [])]
     .flat()
-    .filter((t) => !t.done);
+    .filter((t) => !t.done && !isOldTodo(t));
   const overdue = open.filter((t) => t.due && daysUntil(t.due) < 0);
   const soon = open.filter((t) => t.due && dateTone(t.due) === "soon");
   const rest = open.filter((t) => !overdue.includes(t) && !soon.includes(t));
@@ -1872,6 +1883,7 @@ async function viewProject(id) {
     // Todos handle their own clicks; they must not open the link's form.
     wrap.addEventListener("click", (e) => e.stopPropagation());
     let editing = null; // a todo, "new", or null
+    let showOld = false; // show the todos hidden by isOldTodo()
 
     const change = (todos) => {
       owner.todos = todos;
@@ -2006,7 +2018,9 @@ async function viewProject(id) {
     }
 
     function render() {
-      const items = owner.todos.map(row);
+      // The one being edited stays visible.
+      const old = owner.todos.filter((t) => isOldTodo(t) && t !== editing);
+      const items = owner.todos.filter((t) => showOld || !old.includes(t)).map(row);
       if (editing === "new") items.push(editor(null));
       const list = h("ul", { class: "todo-list" }, items);
       if (!readOnly) {
@@ -2019,9 +2033,31 @@ async function viewProject(id) {
         });
       }
       const nodes = items.length ? [list] : [];
+      const actions = [];
       if (!readOnly && editing !== "new") {
-        nodes.push(h("button", { type: "button", class: "link-button add-todo reveal-action", onclick: () => startEditing("new") }, "+ Add todo"));
+        actions.push(h("button", { type: "button", class: "link-button add-todo reveal-action", onclick: () => startEditing("new") }, "+ Add todo"));
       }
+      if (old.length) {
+        const mentions = old.filter((t) => !t.done).length;
+        const done = old.length - mentions;
+        const what = [done ? `${done} done` : "", mentions ? `${mentions} old mention${mentions === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ");
+        actions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "link-button old-todos",
+              title: "Done todos and Slack todos from old @-mentions are hidden after some days (Settings)",
+              onclick: () => {
+                showOld = !showOld;
+                render();
+              },
+            },
+            showOld ? `Hide older todos (${what})` : `Show older todos (${what})`,
+          ),
+        );
+      }
+      if (actions.length) nodes.push(h("div", { class: "todo-actions" }, actions));
       wrap.replaceChildren(...nodes);
     }
 
@@ -3035,6 +3071,8 @@ async function viewSettings() {
   }
   const slackMinutes = h("input", { type: "number", min: 15, value: config.slack.poll_minutes });
   const slackReactions = h("input", { type: "text", value: (config.slack.todo_reactions || []).join(", "), placeholder: "eyes" });
+  const hideMentions = h("input", { type: "number", min: 0, value: config.slack.hide_mentions_after_days ?? 14 });
+  const hideDone = h("input", { type: "number", min: 0, value: config.todos?.hide_done_after_days ?? 14 });
 
   const lines = (el) => el.value.split("\n").map((s) => s.trim()).filter(Boolean);
 
@@ -3047,6 +3085,7 @@ async function viewSettings() {
     next.roles.available = lines(roles);
     next.dates = { ...(next.dates || {}), labels: lines(dateLabels) };
     next.meetings = { ...(next.meetings || {}), my_emails: lines(myEmails) };
+    next.todos = { ...(next.todos || {}), hide_done_after_days: Math.max(0, Number(hideDone.value) || 0) };
     next.port = Number(port.value);
     next.autostart = autostart.checked;
     next.jira = {
@@ -3062,6 +3101,7 @@ async function viewSettings() {
       token_env: slackTokenEnv.value.trim(),
       poll_minutes: Number(slackMinutes.value) || 240,
       todo_reactions: slackReactions.value.split(",").map((r) => r.trim().replace(/^:|:$/g, "")).filter(Boolean),
+      hide_mentions_after_days: Math.max(0, Number(hideMentions.value) || 0),
     };
     next.wiki = {
       ...next.wiki,
@@ -3230,6 +3270,13 @@ async function viewSettings() {
         myEmails,
         h("small", {}, "One per line. When you drop a meeting on a project, its participants are added to the project's people — except you. Your JIRA and wiki emails count as well."),
       ),
+      h(
+        "label",
+        {},
+        "Hide done todos after (days)",
+        hideDone,
+        h("small", {}, "Done todos are hidden this many days after they were done (0: never). They stay in the file; “Show older todos” shows them."),
+      ),
     ),
     h(
       "section",
@@ -3338,6 +3385,13 @@ async function viewSettings() {
         h("small", {}, "Or check a link right away with its ↻ button."),
       ),
       h("label", {}, "Todo reactions", slackReactions, h("small", {}, "Comma-separated reaction names without colons, e.g. eyes. Messages you react to with one of these become todos.")),
+      h(
+        "label",
+        {},
+        "Hide mention todos after (days)",
+        hideMentions,
+        h("small", {}, "Todos from @-mentions are hidden when their message is older (0: never). Reaction todos are not hidden. Hidden todos stay in the file; “Show older todos” shows them."),
+      ),
       h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: loadSlackWorkspaces }, "Check tokens again")),
     ),
     h(

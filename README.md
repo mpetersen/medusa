@@ -611,6 +611,15 @@ contain the raw message text plus the thread's top message.
   section, todos attached to a link below that link in `## Links` (see
   [Todo Format](#todo-format)). On the project page they are shown below the
   description, above the links.
+- **Older todos are hidden** (they stay in the file): done todos 14 days after
+  they were done, and Slack todos from @-mentions when their message is older
+  than 14 days (todos from your reactions are not hidden). "Show older
+  todos" below a todo list shows them. Both periods are configurable in
+  Settings (0: never hide). Hidden todos do not count as open on the
+  project cards.
+- Slack todos record why they were created: `via: mention` or
+  `via: reaction`, e.g.
+  `- [ ] Can you review? (created: 2026-12-01, slack: 1700000000.000100, via: mention)`.
 - A global todo view aggregates todos across all active projects.
 
 ---
@@ -753,6 +762,10 @@ token_env = "MEDUSA_JIRA_TOKEN"   # optional; otherwise ~/.medusa/secrets/jira
 token_env = ""            # optional, comma-separated variables; otherwise ~/.medusa/secrets/slack_tokens
 poll_minutes = 240
 todo_reactions = ["eyes"]
+hide_mentions_after_days = 14   # hide todos from older @-mentions (0: never)
+
+[todos]
+hide_done_after_days = 14       # hide done todos after this many days (0: never)
 
 [meetings]
 my_emails = ["me@example.com"]   # not added to a project's people from meetings

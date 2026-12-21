@@ -289,6 +289,10 @@ struct Status {
     my_emails: Vec<String>,
     /// Where errors (e.g. of Slack) are logged.
     log_file: String,
+    /// Done todos are hidden this many days after they were done (0: never).
+    hide_done_after_days: u32,
+    /// Slack todos from @-mentions are hidden when older (0: never).
+    hide_mentions_after_days: u32,
     statuses: &'static [&'static str],
     jira: JiraStatus,
     wiki: WikiStatus,
@@ -342,6 +346,8 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
         roles: config.roles.available.clone(),
         date_labels: config.dates.labels.clone(),
         my_emails: config.my_emails(),
+        hide_done_after_days: config.todos.hide_done_after_days,
+        hide_mentions_after_days: config.slack.hide_mentions_after_days,
         log_file: crate::log::path()
             .unwrap_or_else(|| state.home.log_file())
             .display()
@@ -387,9 +393,31 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
 
 async fn list_projects(State(state): State<Shared>) -> ApiResult<crate::store::Scan> {
     let store = store(&state).await?;
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.scan()).await??,
-    ))
+    let mut scan = tokio::task::spawn_blocking(move || store.scan()).await??;
+    let slack_state = state.slack_state.read().await;
+    for project in &mut scan.projects {
+        mark_slack_todo_sources(&mut project.links, &slack_state);
+    }
+    Ok(Json(scan))
+}
+
+/// Sets `via` (mention or reaction) for Slack todos written before the
+/// attribute existed, from the Slack state (which knows the reaction todos).
+fn mark_slack_todo_sources(links: &mut [crate::store::LinkDto], slack_state: &slack::State) {
+    for link in links.iter_mut().filter(|l| l.kind == "slack") {
+        let reacted = slack_state.by_reaction.get(&link.url);
+        for todo in link
+            .todos
+            .iter_mut()
+            .filter(|t| !t.slack.is_empty() && t.via.is_empty())
+        {
+            todo.via = if reacted.is_some_and(|r| r.contains(&todo.slack)) {
+                "reaction".into()
+            } else {
+                "mention".into()
+            };
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -404,6 +432,7 @@ async fn annotate(state: &AppState, mut project: Project) -> Json<Project> {
     let wiki_cache = state.wiki_cache.read().await;
     let slack_state = state.slack_state.read().await;
     project.loaded_at = now_millis();
+    mark_slack_todo_sources(&mut project.links, &slack_state);
     for link in &mut project.links {
         if link.kind == "slack" {
             link.slack = slack_state.threads.get(&link.url).cloned();
@@ -1152,7 +1181,18 @@ fn apply_slack_todos(
             text: format!("{} [↗]({})", m.text, m.permalink),
             // The day of the message, not the day it was found.
             created: crate::store::slack_date(&m.ts).unwrap_or_else(|| today.clone()),
-            extra: vec![("slack".into(), m.ts.clone())],
+            extra: vec![
+                ("slack".into(), m.ts.clone()),
+                (
+                    "via".into(),
+                    if fetched.reacted.contains(&m.ts) {
+                        "reaction"
+                    } else {
+                        "mention"
+                    }
+                    .into(),
+                ),
+            ],
             notes: if m.context.is_empty() {
                 Vec::new()
             } else {

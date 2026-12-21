@@ -21,6 +21,23 @@ pub struct Config {
     pub wiki: WikiConfig,
     pub slack: SlackConfig,
     pub meetings: MeetingsConfig,
+    pub todos: TodosConfig,
+}
+
+/// Which todos are shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodosConfig {
+    /// Done todos are hidden this many days after they were done (0: never).
+    pub hide_done_after_days: u32,
+}
+
+impl Default for TodosConfig {
+    fn default() -> Self {
+        Self {
+            hide_done_after_days: 14,
+        }
+    }
 }
 
 /// Meetings (dropped Outlook invitations).
@@ -62,6 +79,9 @@ pub struct SlackConfig {
     /// Reactions (names without colons) that turn a message into a todo when
     /// you add them, e.g. `eyes`.
     pub todo_reactions: Vec<String>,
+    /// Todos from @-mentions are hidden when their message is older than
+    /// this many days (0: never).
+    pub hide_mentions_after_days: u32,
 }
 
 impl Default for SlackConfig {
@@ -70,6 +90,7 @@ impl Default for SlackConfig {
             token_env: String::new(),
             poll_minutes: 240,
             todo_reactions: vec!["eyes".into()],
+            hide_mentions_after_days: 14,
         }
     }
 }
@@ -164,6 +185,7 @@ impl Default for Config {
             wiki: WikiConfig::default(),
             slack: SlackConfig::default(),
             meetings: MeetingsConfig::default(),
+            todos: TodosConfig::default(),
         }
     }
 }
