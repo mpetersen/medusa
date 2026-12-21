@@ -389,7 +389,8 @@ above):
 
 In the web UI, links are grouped by kind. Todos are shown below their link;
 clicking a todo turns it into a small form (text, due date), the checkbox
-marks it done. Project cards show the number of open todos.
+marks it done. Project cards show how many todos are overdue or due within a
+week (else the number of open todos).
 
 Links in the front matter (written by earlier versions) are still read and
 moved into the `## Links` section on the next save.

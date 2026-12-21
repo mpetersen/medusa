@@ -271,7 +271,7 @@ button.tag:hover { border-color: color-mix(in srgb, var(--accent) 40%, transpare
 /* Stretched link: the title link covers the whole card. */
 .card-title::after { content: ""; position: absolute; inset: 0; border-radius: inherit; z-index: 0; }
 /* Interactive elements inside the card sit above the stretched link. */
-.card .tag, .card .icon-link, .card .people-count, .card .todo-count { position: relative; z-index: 1; }
+.card .tag, .card .people-count, .card .todo-count, .card .todo-chip { position: relative; z-index: 1; }
 .card-group { font-size: var(--fs-small); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: -0.35rem; }
 .card-desc {
   margin: 0; color: var(--muted); font-size: var(--fs-body); overflow-wrap: anywhere;
@@ -279,12 +279,10 @@ button.tag:hover { border-color: color-mix(in srgb, var(--accent) 40%, transpare
 }
 .card-tags { display: flex; flex-wrap: wrap; gap: 0.3rem; }
 .card-foot { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-top: auto; padding-top: 0.2rem; min-width: 0; }
-.card-links { display: flex; align-items: center; gap: 0.15rem; flex: none; }
-.icon-link {
-  display: inline-grid; place-items: center; width: 1.9rem; height: 1.9rem; border-radius: 999px;
-  font-size: 0.95rem; transition: background 0.15s;
-}
-.icon-link:hover { background: var(--hover); text-decoration: none; }
+.card-links { display: flex; align-items: center; gap: 0.35rem; flex: none; }
+.todo-chip { font-size: var(--fs-small); font-weight: 600; padding: 0.1rem 0.55rem; border-radius: 999px; white-space: nowrap; cursor: default; }
+.todo-chip.overdue { background: var(--error); color: var(--error-text); }
+.todo-chip.soon { background: var(--soon-soft); color: var(--soon); }
 .people-count { font-size: var(--fs-small); color: var(--muted); margin-left: 0.3rem; cursor: default; }
 .todo-count { font-size: var(--fs-small); color: var(--muted); margin-right: 0.3rem; cursor: default; white-space: nowrap; }
 

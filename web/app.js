@@ -70,11 +70,6 @@ function jiraKey(url) {
   return m ? m[1].toUpperCase() : "";
 }
 
-/** A short label for a link: its title, else the JIRA key, else the host. */
-function linkLabel(l) {
-  return l.title || (l.kind === "jira" && jiraKey(l.url)) || hostOf(l.url);
-}
-
 function externalLink(url, text, cls) {
   if (!isSafeUrl(url)) return h("span", {}, text);
   return h("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: cls }, text);
@@ -335,8 +330,13 @@ function todayIso() {
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
 }
 
-const openTodoCount = (p) =>
-  [p.todos || [], ...p.links.map((l) => l.todos || [])].reduce((n, todos) => n + todos.filter((t) => !t.done).length, 0);
+/** Open todos of a project (its own and its links'), with overdue and due-soon ones. */
+function todoStats(p) {
+  const open = [p.todos || [], ...p.links.map((l) => l.todos || [])].flat().filter((t) => !t.done);
+  const overdue = open.filter((t) => t.due && daysUntil(t.due) < 0);
+  const soon = open.filter((t) => t.due && dateTone(t.due) === "soon");
+  return { open, overdue, soon };
+}
 
 function formatDate(iso) {
   const [y, m, d] = iso.split("-").map(Number);
@@ -721,7 +721,8 @@ async function viewProjects() {
  */
 function projectCard(p, onTag, { showGroup = false } = {}) {
   const next = nextDate(p);
-  const todos = openTodoCount(p);
+  const todos = todoStats(p);
+  const list = (ts) => ts.map((t) => `• ${t.text.replace(/\s*\[[^\]]*\]\([^)]*\)/g, "")} (due ${formatDate(t.due)})`).join("\n");
   const desc = p.description
     .replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, "")
     .replace(/[#*`>\[\]]/g, "")
@@ -738,7 +739,7 @@ function projectCard(p, onTag, { showGroup = false } = {}) {
     showGroup && p.group ? h("div", { class: "card-group" }, p.group) : null,
     desc ? h("p", { class: "card-desc" }, desc.slice(0, 240)) : null,
     p.tags.length ? h("div", { class: "card-tags" }, tagChips(p.tags, onTag)) : null,
-    next || todos || p.links.length || p.people.length
+    next || todos.open.length || p.people.length
       ? h(
           "div",
           { class: "card-foot" },
@@ -753,12 +754,15 @@ function projectCard(p, onTag, { showGroup = false } = {}) {
           h(
             "span",
             { class: "card-links" },
-            todos ? h("span", { class: "todo-count", title: `${todos} open todo${todos === 1 ? "" : "s"}` }, `☐ ${todos}`) : null,
-            p.links.slice(0, 5).map((l) => {
-              const a = externalLink(l.url, KIND_ICONS[l.kind] || "🔗", "icon-link");
-              a.title = l.kind === "jira" && jiraKey(l.url) ? [jiraKey(l.url), l.title].filter(Boolean).join(" · ") : linkLabel(l);
-              return a;
-            }),
+            todos.overdue.length
+              ? h("span", { class: "todo-chip overdue", title: `Overdue:\n${list(todos.overdue)}` }, `${todos.overdue.length} overdue`)
+              : null,
+            todos.soon.length
+              ? h("span", { class: "todo-chip soon", title: `Due within a week:\n${list(todos.soon)}` }, `${todos.soon.length} due soon`)
+              : null,
+            !todos.overdue.length && !todos.soon.length && todos.open.length
+              ? h("span", { class: "todo-count", title: `${todos.open.length} open todo${todos.open.length === 1 ? "" : "s"}, none due soon` }, `☐ ${todos.open.length}`)
+              : null,
             p.people.length ? h("span", { class: "people-count", title: p.people.map((x) => x.name || x.email).join(", ") }, `👤 ${p.people.length}`) : null,
           ),
         )
