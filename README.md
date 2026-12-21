@@ -721,7 +721,8 @@ Main views:
   elsewhere (Esc cancels). Links (within their kind), people and todos are
   reordered by drag and drop (grip on the left; ↑/↓ on a focused grip);
   dates are always chronological, projects and groups alphabetical.
-  Archived projects are read-only.
+  Archived projects are read-only. "Open in Obsidian" opens the project's
+  `project.md` in Obsidian (can be turned off in Settings → Storage).
 - **Todos** — all todos across projects.
 - **Archive** — archived projects.
 - **Settings** — root folder, ignore patterns, port, auto-launch, integrations,
@@ -744,6 +745,7 @@ autostart = true
 [storage]
 root = "~/Obsidian/Work/Projects"
 ignore = [".obsidian", "templates", "attachments"]
+open_in_obsidian = true   # "Open in Obsidian" button on project pages
 archive_folder = "_Archive"
 
 [roles]

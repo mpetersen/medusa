@@ -512,10 +512,10 @@ a.item-sub:hover { color: var(--accent-text); }
 
 .toast {
   position: fixed; bottom: 1.25rem; left: 50%; transform: translateX(-50%); z-index: 100; max-width: min(480px, calc(100vw - 2rem));
-  background: var(--text); color: var(--bg); padding: 0.7rem 1.1rem; border-radius: 999px;
+  background: var(--text); color: var(--bg); padding: 0.7rem 1.1rem; border-radius: var(--radius-sm);
   box-shadow: 0 8px 28px rgba(45, 40, 30, 0.2); font-size: var(--fs-body); font-weight: 500;
 }
-.toast.error { background: var(--error-strong); color: #fff; border-radius: var(--radius); }
+.toast.error { background: var(--error-strong); color: #fff; }
 
 /* --- JIRA ------------------------------------------------------------------------- */
 

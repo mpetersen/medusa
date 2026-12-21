@@ -2793,6 +2793,17 @@ async function viewProject(id) {
             "div",
             { class: "header-actions" },
             saveState,
+            st.open_in_obsidian
+              ? h(
+                  "a",
+                  {
+                    class: "button",
+                    href: `obsidian://open?path=${enc(`${root}/${p.id}/project.md`)}`,
+                    title: "Open project.md in Obsidian (the root folder must be in an Obsidian vault)",
+                  },
+                  "Open in Obsidian",
+                )
+              : null,
             archiveButton(),
           ),
           readOnly ? h("p", { class: "notice small" }, "Archived projects are read-only. Unarchive to make changes.") : null,
@@ -2957,6 +2968,7 @@ async function viewSettings() {
   const ignore = autosize(h("textarea", { rows: 3 }));
   ignore.value = config.storage.ignore.join("\n");
   const archive = h("input", { type: "text", value: config.storage.archive_folder });
+  const openInObsidian = h("input", { type: "checkbox", checked: config.storage.open_in_obsidian !== false });
   const roles = autosize(h("textarea", { rows: 3 }));
   roles.value = config.roles.available.join("\n");
   const dateLabels = autosize(h("textarea", { rows: 3 }));
@@ -3082,6 +3094,7 @@ async function viewSettings() {
     next.storage.root = root.value;
     next.storage.ignore = lines(ignore);
     next.storage.archive_folder = archive.value;
+    next.storage.open_in_obsidian = openInObsidian.checked;
     next.roles.available = lines(roles);
     next.dates = { ...(next.dates || {}), labels: lines(dateLabels) };
     next.meetings = { ...(next.meetings || {}), my_emails: lines(myEmails) };
@@ -3256,6 +3269,12 @@ async function viewSettings() {
       h("label", {}, "Root folder", root, h("small", {}, "All projects live below this folder, e.g. your Obsidian vault or a subfolder of it.")),
       h("label", {}, "Ignored folders", ignore, h("small", {}, "One per line. Folder names or relative paths; * matches anything. Hidden folders are always skipped.")),
       h("label", {}, "Archive folder", archive, h("small", {}, "Archived projects are moved here (below the root folder).")),
+      h(
+        "label",
+        { class: "checkbox" },
+        openInObsidian,
+        h("span", {}, " Show “Open in Obsidian” on project pages", h("small", {}, "Opens the project's project.md in Obsidian. The root folder must be inside an Obsidian vault.")),
+      ),
     ),
     h(
       "section",

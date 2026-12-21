@@ -150,6 +150,9 @@ pub struct StorageConfig {
     pub ignore: Vec<String>,
     /// Folder below the root that holds archived projects.
     pub archive_folder: String,
+    /// Show "Open in Obsidian" on project pages (the root folder should be
+    /// in an Obsidian vault).
+    pub open_in_obsidian: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,6 +204,7 @@ impl Default for StorageConfig {
                 "attachments".into(),
             ],
             archive_folder: "_Archive".into(),
+            open_in_obsidian: true,
         }
     }
 }

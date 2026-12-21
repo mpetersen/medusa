@@ -285,6 +285,8 @@ struct Status {
     autostart_supported: bool,
     roles: Vec<String>,
     date_labels: Vec<String>,
+    /// Show "Open in Obsidian" on project pages.
+    open_in_obsidian: bool,
     /// Your email addresses (marked in meeting participants).
     my_emails: Vec<String>,
     /// Where errors (e.g. of Slack) are logged.
@@ -345,6 +347,7 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
         autostart_supported: service::manager() != service::Manager::None,
         roles: config.roles.available.clone(),
         date_labels: config.dates.labels.clone(),
+        open_in_obsidian: config.storage.open_in_obsidian,
         my_emails: config.my_emails(),
         hide_done_after_days: config.todos.hide_done_after_days,
         hide_mentions_after_days: config.slack.hide_mentions_after_days,
