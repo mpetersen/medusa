@@ -641,10 +641,19 @@ dropping them on a meeting or with 📎; removing a file from a meeting (or
 deleting the meeting) deletes it from `attachments/` unless another meeting
 lists it.
 
-**From Outlook:** drag a meeting from Outlook onto the project page: an
-`.ics` file, or the invitation e-mail as `.eml` (several files at once work,
-too). "Import files…" in the Meetings section does the same without drag and
-drop. Each occurrence of a recurring meeting is dropped on its own.
+**From Outlook:** drop an `.ics` file or an invitation e-mail (`.eml`) on
+the project page (several files at once work, too); "Import files…" in the
+Meetings section does the same without drag and drop. Each occurrence of a
+recurring meeting is dropped on its own.
+
+Outlook creates these files only when you drag a meeting or e-mail to the
+desktop or a folder — browsers never receive them. So drag it to the desktop
+first, then drag that file onto Medusa. Dragging a calendar entry from
+Outlook straight onto the page still works partly: Outlook then hands over
+only its title, date, time and location (as text), and Medusa creates the
+meeting from these. Dropping its `.ics` later fills in participants,
+description and attachments: the meeting is matched by title and date. An
+e-mail dragged straight from Outlook carries nothing Medusa can use.
 
 **Updates:** a meeting from Outlook is identified by its Outlook id (and the
 occurrence, for a series). Dropping it again — e.g. the update after the

@@ -461,6 +461,30 @@ fn used_by_other(meetings: &[Meeting], except: Option<usize>, name: &str) -> boo
     })
 }
 
+/// The meeting an invitation belongs to: the one with its calendar id, else
+/// a meeting created in Medusa (e.g. from the text Outlook hands over when a
+/// calendar entry is dropped on the browser) with the same title and date,
+/// which then takes over the calendar id.
+pub fn find(meetings: &[Meeting], invite: &Invite) -> Option<usize> {
+    let uid = invite.uid.trim();
+    let title = invite
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    meetings
+        .iter()
+        .position(|m| !uid.is_empty() && m.uid == uid && m.recurrence_id == invite.recurrence_id)
+        .or_else(|| {
+            meetings.iter().position(|m| {
+                m.uid.starts_with("medusa")
+                    && m.date == invite.date
+                    && !title.is_empty()
+                    && m.title.to_lowercase() == title.to_lowercase()
+            })
+        })
+}
+
 /// Creates or updates the meeting of an invitation in `meetings` (kept
 /// newest first) and writes its attached files to the project's
 /// attachments folder (unless `write` is false: a dry run). `update` says
@@ -477,9 +501,7 @@ pub fn import(
     } else {
         invite.uid.trim().to_string()
     };
-    let index = meetings
-        .iter()
-        .position(|m| m.uid == uid && m.recurrence_id == invite.recurrence_id);
+    let index = find(meetings, invite);
     let mut meeting = match index {
         Some(i) => {
             let m = &meetings[i];
@@ -497,6 +519,8 @@ pub fn import(
     };
     let before = index.map(|i| meetings[i].clone());
     if let Some(i) = index.filter(|_| update == Update::Schedule) {
+        meeting.uid = uid;
+        meeting.recurrence_id = invite.recurrence_id.clone();
         meeting.sequence = invite.sequence;
         meeting.modified = invite.modified.clone();
         meeting.status = if invite.cancelled {
@@ -871,6 +895,27 @@ mod tests {
         prune_files(&meetings, &[], project);
         assert!(!project.join(ATTACHMENTS_DIR).exists());
         assert_ne!(new_uid(), new_uid());
+
+        // A meeting created in Medusa (e.g. from Outlook's text) takes over
+        // the calendar id of its invitation (same title and date).
+        let mut meetings = vec![Meeting {
+            title: "PM Check-in".into(),
+            date: "2026-12-17".into(),
+            time: "14:00".into(),
+            uid: new_uid(),
+            todos: vec![parse_todo("[ ] Prepare")],
+            ..Default::default()
+        }];
+        let mut full = invite();
+        full.files.clear();
+        assert_eq!(
+            import(&mut meetings, project, &full, Update::All, true).unwrap(),
+            Outcome::Updated
+        );
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(meetings[0].uid, "uid-1");
+        assert_eq!(meetings[0].participants.len(), 2);
+        assert_eq!(meetings[0].todos[0].text, "Prepare");
     }
 
     #[test]

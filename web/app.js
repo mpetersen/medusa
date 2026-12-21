@@ -45,7 +45,9 @@ function toast(message, kind = "info") {
   el.textContent = message;
   el.className = `toast ${kind}`;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => el.classList.add("hidden"), kind === "error" ? 8000 : 3000);
+  // Long messages stay longer.
+  const ms = kind === "error" ? 8000 : Math.min(10000, Math.max(3000, message.length * 50));
+  toast.timer = setTimeout(() => el.classList.add("hidden"), ms);
 }
 
 const enc = encodeURIComponent;
@@ -503,6 +505,84 @@ function setView(nav, ...nodes) {
 
 // Files dragged onto the window: the project page takes them (meetings);
 // elsewhere they are ignored instead of being opened by the browser.
+const MONTHS = {
+  jan: 1, january: 1, januar: 1, "jän": 1, jaenner: 1, "jänner": 1,
+  feb: 2, february: 2, februar: 2,
+  mar: 3, march: 3, "mär": 3, "märz": 3, maerz: 3,
+  apr: 4, april: 4,
+  may: 5, mai: 5,
+  jun: 6, june: 6, juni: 6,
+  jul: 7, july: 7, juli: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10, okt: 10, oktober: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12, dez: 12, dezember: 12,
+};
+
+/**
+ * A calendar entry dragged out of Outlook arrives as text, e.g.
+ * "Title\nWhen: Tuesday, 22. December 2026 at 10:05-10:30.\nLocation: Room 1"
+ * (English or German labels and month names; 12- or 24-hour times). Returns
+ * { title, date, time, end, location } or null.
+ */
+function parseOutlookText(text) {
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const value = (re) => {
+    const line = lines.find((l) => re.test(l));
+    return line ? line.replace(/^[^:]*:\s*/, "").trim() : null;
+  };
+  const when = value(/^(when|wann|date|datum|zeit|time)\s*:/i);
+  if (!when) return null;
+  const title = lines.find((l) => !/^(when|wann|date|datum|zeit|time|location|where|ort)\s*:/i.test(l)) || "";
+  const location = (value(/^(location|where|ort)\s*:/i) || "").replace(/\.$/, "");
+
+  let year, month, day;
+  const iso = when.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+  const dotted = when.match(/\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b/);
+  const slashed = when.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+  if (iso) [, year, month, day] = iso.map(Number);
+  else if (dotted) [, day, month, year] = dotted.map(Number);
+  else if (slashed) [, month, day, year] = slashed.map(Number);
+  else {
+    const words = when.toLowerCase().match(/[\p{L}]+|\d+/gu) || [];
+    const at = words.findIndex((w) => MONTHS[w] || MONTHS[w.slice(0, 3)]);
+    if (at < 0) return null;
+    month = MONTHS[words[at]] || MONTHS[words[at].slice(0, 3)];
+    const num = (w) => (w && /^\d{1,2}$/.test(w) ? Number(w) : 0);
+    day = num(words[at - 1]) || num(words[at + 1]);
+    year = Number(words.find((w) => /^\d{4}$/.test(w)));
+  }
+  if (!(year && month >= 1 && month <= 12 && day >= 1 && day <= 31)) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  const times = [...when.matchAll(/\b(\d{1,2})[:.](\d{2})\s*(a\.?m\.?|p\.?m\.?)?/gi)]
+    .filter((m) => !(Number(m[1]) === day && Number(m[2]) === month && dotted))
+    .map((m) => {
+      let h = Number(m[1]);
+      const ampm = (m[3] || "").toLowerCase().replace(/\./g, "");
+      if (ampm === "pm" && h < 12) h += 12;
+      if (ampm === "am" && h === 12) h = 0;
+      return `${pad(h)}:${m[2]}`;
+    })
+    .filter((t) => Number(t.slice(0, 2)) < 24 && Number(t.slice(3)) < 60);
+  // "10:05 AM-10:30 AM" and "10:05-10:30 PM": a lone AM/PM applies to both.
+  const loneMeridiem = when.match(/\d{1,2}[:.]\d{2}\s*[-–]\s*\d{1,2}[:.]\d{2}\s*(pm)/i);
+  if (loneMeridiem && times.length === 2 && Number(times[0].slice(0, 2)) < 12 && Number(times[1].slice(0, 2)) >= 12) {
+    const start = Number(times[0].slice(0, 2)) + 12;
+    if (start <= Number(times[1].slice(0, 2))) times[0] = `${pad(start)}${times[0].slice(2)}`;
+  }
+  return {
+    title,
+    date: `${year}-${pad(month)}-${pad(day)}`,
+    time: times[0] || "",
+    end: times[1] || "",
+    location,
+  };
+}
+
 // Drags from outside the page (files, Outlook, other apps): the project page
 // takes them (meetings); elsewhere they are ignored instead of being opened by
 // the browser. Drags inside the page (reordering rows) start a dragstart here.
@@ -534,8 +614,7 @@ window.addEventListener("drop", (e) => {
     const ics = data.find((d) => /BEGIN:VCALENDAR/i.test(d.value));
     if (ics) files.push(new File([ics.value.slice(ics.value.search(/BEGIN:VCALENDAR/i))], "dropped.ics", { type: "text/calendar" }));
   }
-  if (files.length) state.fileDrop(files, e.target);
-  else unusableDrop(data);
+  state.fileDrop(files, e.target, data);
 });
 
 /**
@@ -552,11 +631,11 @@ function unusableDrop(data) {
       h(
         "p",
         {},
-        "The dropped item contains no file and no calendar data, so Medusa cannot read the meeting. Outlook hands over meetings as files only in some cases; otherwise save the meeting as an ",
+        "The dropped item contains no file and no meeting details. Outlook creates the file (",
         h("code", {}, ".ics"),
-        " file or the invitation as ",
+        ", ",
         h("code", {}, ".eml"),
-        " and drop that file.",
+        ") only when you drop on the desktop or a folder; browsers never receive it. Drag the email or meeting to the desktop first, then drag that file onto Medusa.",
       ),
       h("details", { class: "small" }, h("summary", {}, "What was received"), h("pre", { class: "drop-data" }, shown)),
     ],
@@ -2376,6 +2455,42 @@ async function viewProject(id) {
     });
   }
 
+  /**
+   * A calendar entry dragged out of Outlook: only title, date, time and
+   * location arrive (as text). The meeting is created from these; dropping
+   * its .ics later fills in the rest (it is matched by title and date).
+   */
+  function addMeetingFromText(entry) {
+    const title = entry.title || "Meeting";
+    const existing = p.meetings.find((m) => m.date === entry.date && m.title.toLowerCase() === title.toLowerCase());
+    if (existing) {
+      return toast(`"${title}" (${formatDate(entry.date)}) is already in the project`);
+    }
+    p.meetings = [
+      ...p.meetings,
+      {
+        key: "",
+        title,
+        date: entry.date,
+        time: entry.time,
+        end: entry.end,
+        location: entry.location,
+        online: "",
+        status: "",
+        organizer: null,
+        participants: [],
+        description: "",
+        attachments: [],
+        todos: [],
+      },
+    ];
+    save();
+    if (!openEditors) render();
+    toast(
+      `Added "${title}" (${formatDate(entry.date)}). Outlook hands the browser only title, time and location: for participants and description, drag the meeting to the desktop and drop that .ics file here.`,
+    );
+  }
+
   /** Attaches files to a saved meeting. */
   async function attachFiles(m, files) {
     if (readOnly || !files.length) return;
@@ -2432,8 +2547,13 @@ async function viewProject(id) {
    * Dropped files: invitations (.ics, .eml) create or update meetings; other
    * files are attached to the meeting they were dropped on.
    */
-  function dropFiles(files, target) {
+  function dropFiles(files, target, data = []) {
     if (readOnly) return;
+    if (!files.length) {
+      const text = data.find((d) => d.type === "text/plain")?.value || "";
+      const entry = parseOutlookText(text);
+      return entry ? addMeetingFromText(entry) : unusableDrop(data);
+    }
     const isInvite = (f) => /\.(ics|eml|vcs)$/i.test(f.name);
     const others = files.filter((f) => !isInvite(f));
     if (others.length) {

@@ -558,11 +558,8 @@ impl Store {
             };
             for invite in invites {
                 let when = |date: &str, time: &str| format!("{date} {time}").trim().to_string();
-                let previous_when = doc
-                    .meetings
-                    .iter()
-                    .find(|m| m.uid == invite.uid.trim() && m.recurrence_id == invite.recurrence_id)
-                    .map(|m| when(&m.date, &m.time))
+                let previous_when = meetings::find(&doc.meetings, &invite)
+                    .map(|i| when(&doc.meetings[i].date, &doc.meetings[i].time))
                     .unwrap_or_default();
                 let mut ask = false;
                 if dry_run {
