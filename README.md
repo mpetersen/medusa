@@ -95,7 +95,7 @@ The installer:
    ├── medusa.env          # optional environment variables (e.g. secrets)
    ├── people.json         # people directory for autocomplete
    ├── index/              # derived data, e.g. jira.json (safe to delete)
-   └── logs/               # log files
+   └── logs/               # medusa.log: errors and warnings (rotated at 5 MB)
    ```
 3. Adds `~/.medusa/bin` to your `PATH` (via a symlink in `~/.local/bin` or a
    shell profile entry).
@@ -539,6 +539,14 @@ the workspace and add the new user token in Medusa (and remove the old one).
 Settings → Slack shows the scopes each token really has. Enterprise Grid
 organization tokens work as well: where Slack needs the workspace (e.g. for
 your reactions), Medusa asks for each workspace of the organization.
+
+**Errors** are shown at the link and logged with Slack's details (method,
+workspace, the conversation, missing and granted scopes) to
+`~/.medusa/logs/medusa.log`. `team_access_not_granted` means the token's
+Slack app is not granted access to the workspace of that conversation (in an
+Enterprise Grid organization, the app is installed for the organization but
+not added to every workspace): ask an admin to add the app to that
+workspace, or add a token installed in that workspace in Settings → Slack.
 
 You can **reuse an existing token**, e.g. one you already created for a Slack
 MCP server, as long as it is a user token with these scopes. Bot tokens

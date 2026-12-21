@@ -441,6 +441,8 @@ pub struct Client {
     /// Messages I reacted to (`reactions.list`, fetched once per client),
     /// or why they could not be read.
     my_reactions: std::cell::OnceCell<Result<Vec<Value>, String>>,
+    /// The workspace, for the log (set once known).
+    label: std::cell::RefCell<String>,
 }
 
 impl Client {
@@ -454,11 +456,47 @@ impl Client {
             auth: format!("Bearer {token}"),
             users: Default::default(),
             my_reactions: Default::default(),
+            label: Default::default(),
         })
     }
 
-    /// Calls a Web API method; returns the JSON answer and the granted scopes.
+    /// Calls a Web API method; returns the JSON answer and the granted
+    /// scopes. Failures are logged with the details Slack sends (needed and
+    /// granted scopes, warnings), also when the caller carries on.
     fn call_with_scopes(&self, method: &str, params: &[(&str, &str)]) -> Result<(Value, String)> {
+        let result = self.call_inner(method, params);
+        if let Err((e, details)) = &result {
+            let label = self.label.borrow();
+            let workspace = if label.is_empty() {
+                "unknown workspace".to_string()
+            } else {
+                label.clone()
+            };
+            // The ids of what was asked for (never the token).
+            let asked: Vec<String> = params
+                .iter()
+                .filter(|(k, _)| matches!(*k, "channel" | "ts" | "user" | "team_id"))
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            crate::log::warn(
+                "slack",
+                &format!(
+                    "{method} ({workspace}{}{}) failed: {e:#}{details}",
+                    if asked.is_empty() { "" } else { ", " },
+                    asked.join(", ")
+                ),
+            );
+        }
+        result.map_err(|(e, _)| e)
+    }
+
+    /// The call itself; errors come with Slack's details for the log.
+    fn call_inner(
+        &self,
+        method: &str,
+        params: &[(&str, &str)],
+    ) -> Result<(Value, String), (anyhow::Error, String)> {
+        let plain = |e: anyhow::Error| (e, String::new());
         let mut request = self
             .agent
             .get(&format!("{}/{method}", api_base().trim_end_matches('/')))
@@ -468,10 +506,10 @@ impl Client {
         }
         let mut response = request
             .call()
-            .map_err(|e| anyhow!("cannot reach Slack: {e}"))?;
+            .map_err(|e| plain(anyhow!("cannot reach Slack: {e}")))?;
         let status = response.status().as_u16();
         if status == 429 {
-            bail!("Slack rate limit reached; will retry later");
+            return Err(plain(anyhow!("Slack rate limit reached; will retry later")));
         }
         let scopes = response
             .headers()
@@ -482,10 +520,34 @@ impl Client {
         let value: Value = response
             .body_mut()
             .read_json()
-            .with_context(|| format!("Slack answered {status} with an unreadable body"))?;
+            .with_context(|| format!("Slack answered {status} with an unreadable body"))
+            .map_err(plain)?;
         if value["ok"].as_bool() != Some(true) {
             let error = value["error"].as_str().unwrap_or("unknown error");
-            bail!("{}", explain(error, value["needed"].as_str()));
+            let mut details = Vec::new();
+            for key in ["needed", "provided"] {
+                if let Some(v) = value[key].as_str() {
+                    details.push(format!("{key} scopes: {v}"));
+                }
+            }
+            if let Some(w) = value["response_metadata"]["messages"].as_array() {
+                details.extend(w.iter().filter_map(|m| m.as_str()).map(str::to_string));
+            }
+            if let Some(w) = value["warning"].as_str() {
+                details.push(format!("warning: {w}"));
+            }
+            if !scopes.is_empty() && value["provided"].is_null() {
+                details.push(format!("token scopes: {scopes}"));
+            }
+            let details = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", details.join("; "))
+            };
+            return Err((
+                anyhow!("{}", explain(error, value["needed"].as_str())),
+                details,
+            ));
         }
         Ok((value, scopes))
     }
@@ -742,6 +804,21 @@ fn explain(error: &str, needed: Option<&str>) -> String {
         "not_allowed_token_type" => {
             "this is not a user token: use a Slack user token (xoxp-…), not a bot token".into()
         }
+        "team_access_not_granted" => {
+            "the Slack app of this token is not granted access to this workspace (team_access_not_granted): \
+             in an Enterprise Grid organization, an admin has to add the app to the workspace, \
+             or add a token installed in that workspace in Settings → Slack"
+                .into()
+        }
+        "access_denied" | "ekm_access_denied" => {
+            format!("Slack denied access ({error}); an admin policy may block this app")
+        }
+        "org_login_required" | "enterprise_is_restricted" => format!(
+            "the organization restricts this token ({error}); sign in to the organization or ask an admin"
+        ),
+        "invalid_auth_for_workspace" | "not_allowed" => {
+            format!("this token may not do this in this workspace ({error})")
+        }
         other => format!("Slack error: {other}"),
     }
 }
@@ -766,8 +843,12 @@ pub fn connect(home: &MedusaHome, config: &SlackConfig) -> (Vec<Workspace>, Vec<
             problems.push(format!("{label}: not set"));
             continue;
         };
+        *client.label.borrow_mut() = label.clone();
         match client.identity() {
-            Ok(me) => workspaces.push(Workspace { client, me }),
+            Ok(me) => {
+                *client.label.borrow_mut() = format!("{} as {}", me.host(), me.user);
+                workspaces.push(Workspace { client, me });
+            }
             Err(e) => problems.push(format!("{label}: {e:#}")),
         }
     }

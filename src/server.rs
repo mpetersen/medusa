@@ -92,14 +92,17 @@ pub async fn run(home: MedusaHome) -> Result<()> {
             .await
             .with_context(|| format!("binding 127.0.0.1:{port}"))?;
         state.port.store(port, Ordering::SeqCst);
-        eprintln!("Medusa {VERSION} listening on http://localhost:{port}");
+        crate::log::info(
+            "server",
+            &format!("Medusa {VERSION} listening on http://localhost:{port}"),
+        );
         let waiter = state.clone();
         axum::serve(listener, router(state.clone()))
             .with_graceful_shutdown(async move { waiter.restart.notified().await })
             .await
             .context("serving HTTP")?;
     }
-    eprintln!("Medusa stopped");
+    crate::log::info("server", "Medusa stopped");
     Ok(())
 }
 
@@ -259,7 +262,7 @@ impl IntoResponse for ApiError {
             None => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if status == StatusCode::INTERNAL_SERVER_ERROR {
-            eprintln!("error: {:#}", self.0);
+            crate::log::error("api", &format!("{:#}", self.0));
         }
         error(status, format!("{:#}", self.0))
     }
@@ -284,6 +287,8 @@ struct Status {
     date_labels: Vec<String>,
     /// Your email addresses (marked in meeting participants).
     my_emails: Vec<String>,
+    /// Where errors (e.g. of Slack) are logged.
+    log_file: String,
     statuses: &'static [&'static str],
     jira: JiraStatus,
     wiki: WikiStatus,
@@ -337,6 +342,10 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
         roles: config.roles.available.clone(),
         date_labels: config.dates.labels.clone(),
         my_emails: config.my_emails(),
+        log_file: crate::log::path()
+            .unwrap_or_else(|| state.home.log_file())
+            .display()
+            .to_string(),
         statuses: STATUSES,
         jira: {
             let problem = jira::setup_problem(&state.home, &config.jira);
@@ -573,7 +582,7 @@ async fn forget_removed_slack_links(state: &AppState, store: &Store) {
     if slack_state.forget_except(&existing)
         && let Err(e) = slack_state.save(&state.home.slack_state_file())
     {
-        eprintln!("warning: saving the Slack state: {e:#}");
+        crate::log::warn("slack", &format!("saving the Slack state: {e:#}"));
     }
 }
 
@@ -596,7 +605,7 @@ fn remember_people(home: &MedusaHome, project: &Project) {
         if changed { dir.save(&path) } else { Ok(()) }
     });
     if let Err(e) = result {
-        eprintln!("warning: updating the people directory: {e:#}");
+        crate::log::warn("people", &format!("updating the people directory: {e:#}"));
     }
 }
 
@@ -840,7 +849,7 @@ async fn refresh_issues(
         let fields = jira::people_fields(&client, &configured)
             .map(|f| f.found)
             .unwrap_or_else(|e| {
-                eprintln!("warning: looking up JIRA people fields: {e:#}");
+                crate::log::warn("jira", &format!("looking up JIRA people fields: {e:#}"));
                 Vec::new()
             });
         let now = now_secs();
@@ -1080,6 +1089,18 @@ async fn refresh_threads(
                 thread
             }
             Err(e) => {
+                let projects = targets.get(&url).cloned().unwrap_or_default();
+                crate::log::warn(
+                    "slack",
+                    &format!(
+                        "{url}{}: {e:#}",
+                        if projects.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (in {})", projects.join(", "))
+                        }
+                    ),
+                );
                 let mut thread = slack_state.threads.get(&url).cloned().unwrap_or_default();
                 thread.fetched_at = now;
                 thread.error = format!("{e:#}");
@@ -1144,7 +1165,7 @@ fn apply_slack_todos(
     for id in projects {
         match store.add_link_todos(id, url, &todos) {
             Ok(n) => added += n,
-            Err(e) => eprintln!("warning: adding Slack todos to {id}: {e:#}"),
+            Err(e) => crate::log::warn("slack", &format!("adding Slack todos to {id}: {e:#}")),
         }
     }
     let added_at = now_millis();
@@ -1444,7 +1465,7 @@ async fn link_refresh_loop(state: Shared) {
     tokio::time::sleep(Duration::from_secs(10)).await;
     loop {
         if let Err(e) = refresh_links(&state).await {
-            eprintln!("warning: refreshing link data: {e:#}");
+            crate::log::warn("links", &format!("refreshing link data: {e:#}"));
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
@@ -1460,10 +1481,10 @@ async fn refresh_links(state: &AppState) -> Result<()> {
         tokio::task::spawn_blocking(move || store.scan()).await??
     };
     if let Err(e) = refresh_stale_issues(state, &config, &scan).await {
-        eprintln!("warning: refreshing JIRA issues: {e:#}");
+        crate::log::warn("jira", &format!("refreshing JIRA issues: {e:#}"));
     }
     if let Err(e) = fetch_missing_pages(state, &config, &scan).await {
-        eprintln!("warning: fetching wiki pages: {e:#}");
+        crate::log::warn("wiki", &format!("fetching wiki pages: {e:#}"));
     }
     {
         // Links removed (e.g. in Obsidian) are forgotten before checking.
@@ -1471,7 +1492,7 @@ async fn refresh_links(state: &AppState) -> Result<()> {
         forget_removed_slack_links(state, &store).await;
     }
     if let Err(e) = refresh_slack(state, &config, &store, &scan).await {
-        eprintln!("warning: refreshing Slack threads: {e:#}");
+        crate::log::warn("slack", &format!("refreshing Slack threads: {e:#}"));
     }
     // Fill empty titles and authors from what was fetched.
     for project in scan.projects.iter().filter(|p| !p.archived) {
@@ -1482,7 +1503,7 @@ async fn refresh_links(state: &AppState) -> Result<()> {
         if needs {
             let _guard = state.write_lock.lock().await;
             if let Err(e) = fill_project_links(state, &store, &project.id).await {
-                eprintln!("warning: updating links of {}: {e:#}", project.id);
+                crate::log::warn("links", &format!("updating links of {}: {e:#}", project.id));
             }
         }
     }

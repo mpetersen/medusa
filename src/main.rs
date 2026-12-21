@@ -3,6 +3,7 @@ mod config;
 mod ical;
 mod jira;
 mod links;
+mod log;
 mod markdown;
 mod meetings;
 mod members;
@@ -91,6 +92,7 @@ fn serve(home: MedusaHome) -> Result<()> {
     {
         bail!("Medusa is already running (pid {pid})");
     }
+    log::init(home.log_file());
     load_env_file(&home);
     let config = Config::load(&home)?;
     server::ensure_port_free(config.port)?;

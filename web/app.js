@@ -3180,6 +3180,7 @@ async function viewSettings() {
       "section",
       { class: "panel" },
       h("h2", { class: "panel-title" }, "Slack"),
+      h("p", { class: "muted small" }, "Details of Slack errors (e.g. missing scopes or workspace access) are logged to ", h("code", {}, st.log_file || "~/.medusa/logs/medusa.log"), "."),
       h(
         "p",
         { class: "muted small" },
