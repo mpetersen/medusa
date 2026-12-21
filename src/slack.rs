@@ -98,13 +98,53 @@ pub struct Thread {
 pub struct State {
     /// By link URL.
     pub threads: BTreeMap<String, Thread>,
-    /// Messages (ts) already turned into todos, with the time they were added
-    /// (unix milliseconds); they are never added again, even if the todo was
-    /// deleted.
+    /// Per link URL: messages (ts) already turned into todos, with the time
+    /// they were added (unix milliseconds). They are not added again, even if
+    /// the todo was deleted — until the link itself is removed.
+    pub handled_by_link: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Earlier versions: handled messages of all links. Only used for links
+    /// that were known then (those with data in `threads`).
     pub handled: BTreeMap<String, u64>,
 }
 
 impl State {
+    /// Whether a message of the link was already turned into a todo.
+    pub fn is_handled(&self, url: &str, ts: &str) -> bool {
+        self.added_at(url, ts).is_some()
+    }
+
+    /// When a message of the link was turned into a todo (unix ms).
+    pub fn added_at(&self, url: &str, ts: &str) -> Option<u64> {
+        self.handled_by_link
+            .get(url)
+            .and_then(|h| h.get(ts))
+            .or_else(|| {
+                self.threads
+                    .contains_key(url)
+                    .then(|| self.handled.get(ts))
+                    .flatten()
+            })
+            .copied()
+    }
+
+    pub fn mark_handled(&mut self, url: &str, ts: &str, at: u64) {
+        self.handled_by_link
+            .entry(url.to_string())
+            .or_default()
+            .insert(ts.to_string(), at);
+    }
+
+    /// Forgets everything about links that no longer exist, so that a link
+    /// added again starts fresh. Returns true if anything was removed.
+    pub fn forget_except(&mut self, existing: &std::collections::HashSet<&str>) -> bool {
+        let before = (self.threads.len(), self.handled_by_link.len());
+        self.threads
+            .retain(|url, _| existing.contains(url.as_str()));
+        self.handled_by_link
+            .retain(|url, _| existing.contains(url.as_str()));
+        before != (self.threads.len(), self.handled_by_link.len())
+    }
+
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
@@ -1290,6 +1330,29 @@ mod tests {
         assert_eq!(tokens[0].1.as_deref(), Some("xoxp-env"));
         assert_eq!(tokens[1].1, None);
         assert_eq!(setup_problem(&home, &config), None);
+    }
+
+    #[test]
+    fn handled_messages_are_per_link() {
+        let mut state = State::default();
+        let (a, b) = (
+            "https://acme.slack.com/archives/C1",
+            "https://acme.slack.com/archives/C2",
+        );
+        state.mark_handled(a, "1.1", 5);
+        assert!(state.is_handled(a, "1.1"));
+        assert!(!state.is_handled(b, "1.1"));
+        // Legacy (global) entries apply to links known at that time only.
+        state.handled.insert("2.2".into(), 7);
+        state.threads.insert(a.into(), Thread::default());
+        assert_eq!(state.added_at(a, "2.2"), Some(7));
+        assert!(!state.is_handled(b, "2.2"));
+        // Removing the link forgets it: added again, it starts fresh.
+        let existing: std::collections::HashSet<&str> = [b].into_iter().collect();
+        assert!(state.forget_except(&existing));
+        assert!(!state.is_handled(a, "1.1"));
+        assert!(!state.is_handled(a, "2.2"));
+        assert!(!state.forget_except(&existing));
     }
 
     #[test]

@@ -25,6 +25,9 @@
   --error-strong: #a8453a;
   --soon: #94561a;
   --soon-soft: #f8ead7;
+  /* Status dots: clearly distinguishable at a glance. */
+  --dot-overdue: #d23c2e;
+  --dot-soon: #e6a23c;
   --done-soft: #e7efe4;
   --done-text: #4e6b47;
   /* Type scale: text, secondary details, small caps labels. */
@@ -71,6 +74,8 @@
     --error-strong: #9a4a40;
     --soon: #e2a466;
     --soon-soft: #3a2d1e;
+    --dot-overdue: #f06a5c;
+    --dot-soon: #f2c46d;
     --done-soft: #243022;
     --done-text: #a8c79e;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
@@ -277,8 +282,8 @@ button.tag:hover { border-color: color-mix(in srgb, var(--accent) 40%, transpare
   color: var(--muted); font-variant-numeric: tabular-nums; cursor: default; margin-left: 0.25rem;
 }
 .todo-tally .dot { width: 0.55rem; height: 0.55rem; border-radius: 999px; }
-.todo-tally.overdue .dot { background: var(--error-text); }
-.todo-tally.soon .dot { background: var(--soon); }
+.todo-tally.overdue .dot { background: var(--dot-overdue); }
+.todo-tally.soon .dot { background: var(--dot-soon); }
 .todo-tally.open .dot { background: var(--border-strong); }
 .card-group { font-size: var(--fs-small); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: -0.35rem; }
 .card-desc {

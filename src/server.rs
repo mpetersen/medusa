@@ -515,7 +515,7 @@ async fn keep_new_slack_todos(
             continue;
         };
         for todo in &link.todos {
-            let added = slack_state.handled.get(&todo.slack).copied().unwrap_or(0);
+            let added = slack_state.added_at(&link.url, &todo.slack).unwrap_or(0);
             if !todo.slack.is_empty()
                 && added > input.loaded_at
                 && !target.todos.iter().any(|t| t.slack == todo.slack)
@@ -525,6 +525,40 @@ async fn keep_new_slack_todos(
         }
     }
     Ok(())
+}
+
+/// Whether a save removes a Slack link from the project.
+fn input_removes_slack_links(store: &Store, id: &str, input: &ProjectInput) -> bool {
+    store.load(id).is_ok_and(|current| {
+        current
+            .links
+            .iter()
+            .any(|l| l.kind == "slack" && !input.links.iter().any(|i| i.url.trim() == l.url))
+    })
+}
+
+/// Forgets the Slack state of links that are in no project anymore (also
+/// archived ones count), so that a link added again starts fresh: its
+/// messages become todos again, and conversations are checked from the
+/// beginning (last week) again. Best effort.
+async fn forget_removed_slack_links(state: &AppState, store: &Store) {
+    let store = store.clone();
+    let Ok(Ok(scan)) = tokio::task::spawn_blocking(move || store.scan()).await else {
+        return;
+    };
+    let existing: std::collections::HashSet<&str> = scan
+        .projects
+        .iter()
+        .flat_map(|p| &p.links)
+        .filter(|l| l.kind == "slack")
+        .map(|l| l.url.as_str())
+        .collect();
+    let mut slack_state = state.slack_state.write().await;
+    if slack_state.forget_except(&existing)
+        && let Err(e) = slack_state.save(&state.home.slack_state_file())
+    {
+        eprintln!("warning: saving the Slack state: {e:#}");
+    }
 }
 
 /// Adds the project's people to the people directory. Best effort: the
@@ -575,7 +609,11 @@ async fn update_project(
     let _guard = state.write_lock.lock().await;
     let store = store(&state).await?;
     keep_new_slack_todos(&state, &store, &q.id, &mut input).await?;
+    let removed_slack = input_removes_slack_links(&store, &q.id, &input);
     let project = store.update(&q.id, input)?;
+    if removed_slack {
+        forget_removed_slack_links(&state, &store).await;
+    }
     remember_people(&state.home, &project);
     Ok(annotate(&state, project).await)
 }
@@ -870,7 +908,7 @@ async fn refresh_threads(
                 let new: Vec<&slack::TodoMessage> = fetched
                     .todo_messages
                     .iter()
-                    .filter(|m| !slack_state.handled.contains_key(&m.ts))
+                    .filter(|m| !slack_state.is_handled(&url, &m.ts))
                     .collect();
                 // Also with no new todos: fixes the created dates of existing
                 // Slack todos (written only if anything changed).
@@ -899,7 +937,7 @@ async fn refresh_threads(
                     }
                     let added_at = now_millis();
                     for m in new {
-                        slack_state.handled.insert(m.ts.clone(), added_at);
+                        slack_state.mark_handled(&url, &m.ts, added_at);
                     }
                 }
                 seen_people.extend(fetched.people);
@@ -1207,6 +1245,11 @@ async fn refresh_links(state: &AppState) -> Result<()> {
     }
     if let Err(e) = fetch_missing_pages(state, &config, &scan).await {
         eprintln!("warning: fetching wiki pages: {e:#}");
+    }
+    {
+        // Links removed (e.g. in Obsidian) are forgotten before checking.
+        let _guard = state.write_lock.lock().await;
+        forget_removed_slack_links(state, &store).await;
     }
     if let Err(e) = refresh_slack(state, &config, &store, &scan).await {
         eprintln!("warning: refreshing Slack threads: {e:#}");

@@ -1427,7 +1427,7 @@ async function viewProject(id) {
         h(
           "span",
           { class: "monitor-badge", title: `Monitored: @-mentions of you and your todo reactions become todos.${check}` },
-          "👁 monitored",
+          "monitored",
         ),
       );
       if (t?.reactions_error) {
@@ -1946,7 +1946,6 @@ async function viewProject(id) {
 
   function render() {
     const root = st.root;
-    const obsidianUrl = `obsidian://open?path=${enc(`${root}/${p.id}/project.md`)}`;
     setView(
       p.archived ? "archive" : "projects",
       h(
@@ -1974,7 +1973,6 @@ async function viewProject(id) {
             "div",
             { class: "header-actions" },
             saveState,
-            h("a", { class: "button", href: obsidianUrl }, "Open in Obsidian"),
             archiveButton(),
           ),
           readOnly ? h("p", { class: "notice small" }, "Archived projects are read-only. Unarchive to make changes.") : null,

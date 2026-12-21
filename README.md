@@ -502,7 +502,7 @@ For these links:
   last check, including replies in threads with new activity; the first
   check looks back 7 days. Your todo reactions are found on messages of any
   age (via the list of your reactions; needs `reactions:read`). If your
-  reactions cannot be read, the link says why; the tooltip of "👁 monitored"
+  reactions cannot be read, the link says why; the tooltip of "monitored"
   shows the last check and how many of your todo reactions it found.
 - Each such todo carries the message id (`slack: 1700000123.000200`); its
   `created` date is the date of the Slack message (UTC). A
