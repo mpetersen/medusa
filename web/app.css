@@ -539,6 +539,7 @@ a.item-sub:hover { color: var(--accent-text); }
 .meeting-when { white-space: normal; }
 .meeting-when .faint { color: var(--faint); }
 .person-chip.me { color: var(--muted); }
+.drop-data { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-label); background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0.5rem; }
 .update-list { margin: 0; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.2rem; }
 .join-link { font-weight: 600; }
 .meeting-attachments { display: flex; flex-wrap: wrap; gap: 0.2rem 0.8rem; margin-top: 0.3rem; font-size: var(--fs-small); }

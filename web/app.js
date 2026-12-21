@@ -77,9 +77,9 @@ function mailLink(email, text = email, cls) {
 /**
  * A modal dialog with a message and buttons. Resolves to the `value` of the
  * chosen button, or null (Esc, backdrop, Cancel).
- * choices: [{ label, value, primary }]
+ * choices: [{ label, value, primary }]; cancelLabel: the button that resolves to null.
  */
-function choose({ title, body, choices }) {
+function choose({ title, body, choices, cancelLabel = "Cancel" }) {
   return new Promise((resolve) => {
     let result = null;
     const dialog = h(
@@ -93,7 +93,7 @@ function choose({ title, body, choices }) {
         h(
           "div",
           { class: "actions end" },
-          h("button", { type: "button", class: "button", onclick: () => dialog.close() }, "Cancel"),
+          h("button", { type: "button", class: `button ${choices.length ? "" : "primary"}`, onclick: () => dialog.close() }, cancelLabel),
           choices.map((c) =>
             h(
               "button",
@@ -503,9 +503,16 @@ function setView(nav, ...nodes) {
 
 // Files dragged onto the window: the project page takes them (meetings);
 // elsewhere they are ignored instead of being opened by the browser.
+// Drags from outside the page (files, Outlook, other apps): the project page
+// takes them (meetings); elsewhere they are ignored instead of being opened by
+// the browser. Drags inside the page (reordering rows) start a dragstart here.
+let internalDrag = false;
+window.addEventListener("dragstart", () => (internalDrag = true));
+window.addEventListener("dragend", () => (internalDrag = false));
+const isExternal = (e) => !internalDrag && !!e.dataTransfer;
 const hasFiles = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
 window.addEventListener("dragover", (e) => {
-  if (!hasFiles(e)) return;
+  if (!isExternal(e) || (!state.fileDrop && !hasFiles(e))) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = state.fileDrop ? "copy" : "none";
   if (!state.fileDrop) return;
@@ -514,11 +521,49 @@ window.addEventListener("dragover", (e) => {
   state.fileDragTimer = setTimeout(() => document.body.classList.remove("dragging-files"), 200);
 });
 window.addEventListener("drop", (e) => {
-  if (!hasFiles(e)) return;
+  if (!isExternal(e) || (!state.fileDrop && !hasFiles(e))) return;
   e.preventDefault();
   document.body.classList.remove("dragging-files");
-  if (state.fileDrop) state.fileDrop([...e.dataTransfer.files], e.target);
+  if (!state.fileDrop) return;
+  const files = [...e.dataTransfer.files];
+  // Everything else that was dropped, by type (read now: the data is only
+  // available during the drop event).
+  const data = [...e.dataTransfer.types].filter((t) => t !== "Files").map((type) => ({ type, value: e.dataTransfer.getData(type) }));
+  if (!files.length) {
+    // Calendar data as text (some apps hand over iCalendar instead of a file).
+    const ics = data.find((d) => /BEGIN:VCALENDAR/i.test(d.value));
+    if (ics) files.push(new File([ics.value.slice(ics.value.search(/BEGIN:VCALENDAR/i))], "dropped.ics", { type: "text/calendar" }));
+  }
+  if (files.length) state.fileDrop(files, e.target);
+  else unusableDrop(data);
 });
+
+/**
+ * Something was dropped that is no file and no calendar data (e.g. an event
+ * dragged out of Outlook on the web). Shows what was received, so the source
+ * can be supported.
+ */
+function unusableDrop(data) {
+  console.info("Medusa: dropped data", data);
+  const shown = data.map((d) => `${d.type}:\n${d.value.length > 600 ? `${d.value.slice(0, 600)}…` : d.value}`).join("\n\n") || "(nothing)";
+  choose({
+    title: "No meeting in what was dropped",
+    body: [
+      h(
+        "p",
+        {},
+        "The dropped item contains no file and no calendar data, so Medusa cannot read the meeting. Outlook hands over meetings as files only in some cases; otherwise save the meeting as an ",
+        h("code", {}, ".ics"),
+        " file or the invitation as ",
+        h("code", {}, ".eml"),
+        " and drop that file.",
+      ),
+      h("details", { class: "small" }, h("summary", {}, "What was received"), h("pre", { class: "drop-data" }, shown)),
+    ],
+    choices: [],
+    cancelLabel: "Close",
+  });
+}
 
 async function route() {
   state.fileDrop = null;
