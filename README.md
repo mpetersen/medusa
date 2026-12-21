@@ -501,7 +501,9 @@ For these links:
   Threads: all messages are checked. Conversations: new messages since the
   last check, including replies in threads with new activity; the first
   check looks back 7 days. Your todo reactions are found on messages of any
-  age (via the list of your reactions).
+  age (via the list of your reactions; needs `reactions:read`). If your
+  reactions cannot be read, the link says why; the tooltip of "👁 monitored"
+  shows the last check and how many of your todo reactions it found.
 - Each such todo carries the message id (`slack: 1700000123.000200`). A
   message becomes a todo only once, even if you delete the todo; handled
   messages are remembered in `~/.medusa/slack.json`.
@@ -517,6 +519,12 @@ messages); optionally `users:read.email` (emails for people autocomplete) and
 `channels:read`, `groups:read`, `im:read`, `mpim:read` (channel names and
 group DM members; without them, a group DM cannot be told apart from a
 private channel).
+
+The scopes must be **User Token Scopes** (in an app manifest:
+`oauth_config.scopes.user`, not `…scopes.bot`). A token keeps the scopes it
+was created with: after adding scopes to the app, **reinstall the app** to
+the workspace and add the new user token in Medusa (and remove the old one).
+Settings → Slack shows the scopes each token really has.
 
 You can **reuse an existing token**, e.g. one you already created for a Slack
 MCP server, as long as it is a user token with these scopes. Bot tokens

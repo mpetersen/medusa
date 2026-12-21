@@ -1401,12 +1401,16 @@ async function viewProject(id) {
         thread: t.channel_name ? `Thread in #${t.channel_name}` : "Thread",
       }[t.kind];
       if (where) parts.push(h("span", { class: "jira-meta", title: t.workspace || "" }, where));
-      if (t.kind === "unknown") {
+      if (t.kind === "unknown") parts.push(h("span", { class: "jira-meta" }, "Conversation"));
+      if (t.info_error) {
         parts.push(
           h(
             "span",
-            { class: "jira-meta", title: "Add the scopes channels:read, groups:read and mpim:read to the Slack token to see the channel name or the members of a group DM." },
-            "Conversation (name not readable: token lacks channels:read/groups:read/mpim:read)",
+            {
+              class: "link-error",
+              title: "Slack's answer when asked for the conversation's name and members. Settings → Slack shows the scopes the token really has.",
+            },
+            `⚠ No name/members: ${t.info_error}`,
           ),
         );
       }
@@ -1418,9 +1422,19 @@ async function viewProject(id) {
       }
     }
     if (l.monitor) {
+      const check = t?.fetched_at
+        ? `\nLast check ${new Date(t.fetched_at * 1000).toLocaleString()}: ${t.reaction_matches || 0} message(s) here with one of your todo reactions (they become todos once).`
+        : "\nNot checked yet.";
       parts.push(
-        h("span", { class: "monitor-badge", title: "Monitored: @-mentions of you and your todo reactions become todos" }, "👁 monitored"),
+        h(
+          "span",
+          { class: "monitor-badge", title: `Monitored: @-mentions of you and your todo reactions become todos.${check}` },
+          "👁 monitored",
+        ),
       );
+      if (t?.reactions_error) {
+        parts.push(h("span", { class: "link-error", title: t.reactions_error }, `⚠ Your reactions cannot be read: ${t.reactions_error}`));
+      }
     }
     return parts;
   }
@@ -2108,6 +2122,23 @@ async function viewSettings() {
             h("span", { class: "muted small" }, ` (${label})`),
             missing.length ? h("div", { class: "link-error small" }, `Missing scopes: ${missing.join(", ")}`) : null,
             optional.length ? h("div", { class: "muted small" }, `Optional scopes not granted: ${optional.join(", ")}`) : null,
+            missing.length || optional.length
+              ? h(
+                  "div",
+                  { class: "muted small" },
+                  "Scopes must be User Token Scopes (not Bot Token Scopes). After adding them in the Slack app, reinstall the app to the workspace and add the new user token here; existing tokens keep their old scopes.",
+                )
+              : null,
+            me
+              ? h(
+                  "details",
+                  { class: "small muted" },
+                  h("summary", {}, "Scopes this token has"),
+                  me.scopes?.length
+                    ? me.scopes.join(", ")
+                    : "Slack did not report the scopes (the token may still work).",
+                )
+              : null,
           ),
           w.source.type === "stored"
             ? h("button", { type: "button", class: "link-button danger", onclick: () => removeSlackToken(w.source.name, me) }, "Remove")

@@ -82,6 +82,14 @@ pub struct Thread {
     /// Unix seconds of the last fetch attempt.
     pub fetched_at: u64,
     pub error: String,
+    /// Why the conversation's details (name, kind, members) could not be
+    /// read, as answered by Slack; the rest of the data may still be fine.
+    pub info_error: String,
+    /// Monitored links, last check: why your reactions could not be read.
+    pub reactions_error: String,
+    /// Monitored links, last check: messages here carrying one of your todo
+    /// reactions, as reported by Slack's list of your reactions.
+    pub reaction_matches: u32,
 }
 
 /// State of the Slack integration (`~/.medusa/slack.json`).
@@ -365,8 +373,9 @@ pub struct Client {
     auth: String,
     /// User names by id (looked up once per client).
     users: std::cell::RefCell<HashMap<String, User>>,
-    /// Messages I reacted to (`reactions.list`, fetched once per client).
-    my_reactions: std::cell::OnceCell<Vec<Value>>,
+    /// Messages I reacted to (`reactions.list`, fetched once per client),
+    /// or why they could not be read.
+    my_reactions: std::cell::OnceCell<Result<Vec<Value>, String>>,
 }
 
 impl Client {
@@ -490,10 +499,8 @@ impl Client {
     }
 
     /// `conversations.info` (needs a `*:read` scope; `None` without it).
-    fn conversation(&self, id: &str) -> Option<Value> {
-        self.call("conversations.info", &[("channel", id)])
-            .ok()
-            .map(|v| v["channel"].clone())
+    fn conversation(&self, id: &str) -> Result<Value> {
+        Ok(self.call("conversations.info", &[("channel", id)])?["channel"].clone())
     }
 
     /// Members of a (group) DM (needs `mpim:read`/`im:read`).
@@ -532,19 +539,22 @@ impl Client {
     }
 
     /// The messages I reacted to, most recent reactions first (up to 300;
-    /// needs `reactions:read`, empty without it). Items look like
+    /// needs `reactions:read`). Items look like
     /// `{"type": "message", "channel": "C…", "message": {…}}`.
-    fn my_reactions(&self) -> &[Value] {
-        self.my_reactions.get_or_init(|| {
+    fn my_reactions(&self) -> Result<&[Value], String> {
+        let result = self.my_reactions.get_or_init(|| {
             let mut items = Vec::new();
             let mut cursor = String::new();
-            for _ in 0..3 {
+            for page in 0..3 {
                 let mut params = vec![("full", "true"), ("limit", "100")];
                 if !cursor.is_empty() {
                     params.push(("cursor", cursor.as_str()));
                 }
-                let Ok(v) = self.call("reactions.list", &params) else {
-                    break;
+                let v = match self.call("reactions.list", &params) {
+                    Ok(v) => v,
+                    // Later pages failing: keep what was read.
+                    Err(_) if page > 0 => break,
+                    Err(e) => return Err(format!("{e:#}")),
                 };
                 items.extend(v["items"].as_array().cloned().unwrap_or_default());
                 cursor = text(&v["response_metadata"], "next_cursor");
@@ -552,8 +562,9 @@ impl Client {
                     break;
                 }
             }
-            items
-        })
+            Ok(items)
+        });
+        result.as_deref().map_err(Clone::clone)
     }
 
     fn paged(&self, method: &str, params: &[(&str, &str)]) -> Result<Vec<Value>> {
@@ -782,16 +793,21 @@ impl Walk<'_> {
 
 /// Channel kind, name, creator and topic from `conversations.info`.
 fn describe(ws: &Workspace, channel: &str, thread: &mut Thread) {
-    let Some(info) = ws.client.conversation(channel) else {
-        // Without the `*:read` scopes, only `D…` ids are known to be (1:1)
-        // DMs; `C…`/`G…` can be channels, private channels or group DMs.
-        thread.kind = if channel.starts_with('D') {
-            "dm"
-        } else {
-            "unknown"
+    let info = match ws.client.conversation(channel) {
+        Ok(info) => info,
+        Err(e) => {
+            // Slack's actual answer (e.g. a missing scope), shown at the link.
+            thread.info_error = format!("{e:#}");
+            // Without details, only `D…` ids are known to be (1:1) DMs;
+            // `C…`/`G…` can be channels, private channels or group DMs.
+            thread.kind = if channel.starts_with('D') {
+                "dm"
+            } else {
+                "unknown"
+            }
+            .into();
+            return;
         }
-        .into();
-        return;
     };
     let flag = |k: &str| info[k].as_bool().unwrap_or(false);
     thread.kind = if flag("is_im") {
@@ -964,7 +980,14 @@ fn fetch_with(
     // Todo reactions can be added to messages of any age, which the checks
     // above (new messages only, for conversations) miss.
     if monitor {
-        for item in ws.client.my_reactions() {
+        let items = match ws.client.my_reactions() {
+            Ok(items) => items,
+            Err(e) => {
+                thread.reactions_error = e;
+                &[]
+            }
+        };
+        for item in items {
             let m = &item["message"];
             let ts = m["ts"].as_str().unwrap_or_default();
             let in_link = item["channel"].as_str() == Some(r.channel.as_str())
@@ -974,10 +997,13 @@ fn fetch_with(
                     }
                     None => true,
                 };
-            if item["type"].as_str() != Some("message")
-                || !in_link
-                || walk.todos.iter().any(|t| t.ts == ts)
-            {
+            if item["type"].as_str() != Some("message") || !in_link {
+                continue;
+            }
+            if wants_todo(m, &ws.me.user_id, reactions) {
+                thread.reaction_matches += 1;
+            }
+            if walk.todos.iter().any(|t| t.ts == ts) {
                 continue;
             }
             let thread_ts = m["thread_ts"].as_str().unwrap_or_default().to_string();
