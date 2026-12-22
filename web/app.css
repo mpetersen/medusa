@@ -511,7 +511,7 @@ a.item-sub:hover { color: var(--accent-text); }
 }
 .dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); }
 .dialog h2 { margin: 0; font-size: 1.25rem; letter-spacing: -0.01em; }
-.dialog .form p { margin: 0; }
+.dialog .form > p { margin: 0; }
 
 /* --- Toast ------------------------------------------------------------------------- */
 
@@ -572,7 +572,13 @@ a.item-sub:hover { color: var(--accent-text); }
 .dialog.summary-dialog { width: min(760px, calc(100vw - 2rem)); }
 .summary-source { margin: -0.4rem 0 0; overflow-wrap: anywhere; }
 .summary-body { max-height: 60vh; overflow: auto; }
-.summary-text { line-height: 1.55; }
+/* Summaries: the same space after paragraphs, lists and headings. */
+.summary-text { line-height: 1.6; }
+.summary-text .markdown p, .summary-text .markdown ul { margin: 0 0 0.8rem; }
+.summary-text .markdown li + li { margin-top: 0.25rem; }
+.summary-text .markdown h2, .summary-text .markdown h3, .summary-text .markdown h4 { margin: 1.1rem 0 0.4rem; }
+.summary-text .markdown > :first-child { margin-top: 0; }
+.summary-text .markdown > :last-child { margin-bottom: 0; }
 .summary-progress { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 0; }
 .spinner {
   flex: none; width: 1.4rem; height: 1.4rem; border-radius: 999px;
