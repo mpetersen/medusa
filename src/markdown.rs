@@ -93,3 +93,81 @@ pub fn push_indented(out: &mut String, indent: &str, line: &str) {
     }
     out.push('\n');
 }
+
+/// The cells of a table row (`| a | b \\| c |` → `a`, `b | c`).
+pub fn table_cells(line: &str) -> Vec<String> {
+    let inner = line.trim();
+    let inner = inner.strip_prefix('|').unwrap_or(inner);
+    let inner = inner
+        .strip_suffix('|')
+        .filter(|_| !inner.ends_with("\\|"))
+        .unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cell.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cell).trim().to_string()),
+            c => cell.push(c),
+        }
+    }
+    cells.push(cell.trim().to_string());
+    cells
+}
+
+/// Whether a cell is part of a table's header separator (`---`, `:--:`).
+pub fn is_separator(cell: &str) -> bool {
+    let c = cell.trim();
+    !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':'))
+}
+
+/// A Markdown table (`|` in cells escaped, line breaks replaced).
+pub fn render_table(header: &[String], rows: &[Vec<String>]) -> String {
+    let escape = |v: &str| v.replace('|', "\\|").replace(['\n', '\r'], " ");
+    let row = |cells: &[String]| {
+        let cells: Vec<String> = cells
+            .iter()
+            .map(|c| {
+                let c = escape(c);
+                if c.is_empty() {
+                    " ".to_string()
+                } else {
+                    format!(" {c} ")
+                }
+            })
+            .collect();
+        format!("|{}|\n", cells.join("|"))
+    };
+    let mut out = row(header);
+    out.push_str(&format!("|{}\n", " --- |".repeat(header.len())));
+    for cells in rows {
+        out.push_str(&row(cells));
+    }
+    out
+}
+
+/// Parses Markdown tables in `lines`: calls `row` with the column names
+/// (lowercase) and the cells of each row. Returns the lines that are not
+/// part of a table.
+pub fn parse_tables(lines: &[String], mut row: impl FnMut(&[String], Vec<String>)) -> Vec<String> {
+    let mut rest = Vec::new();
+    let mut columns: Option<Vec<String>> = None;
+    for line in lines {
+        if !line.trim_start().starts_with('|') {
+            columns = None;
+            rest.push(line.clone());
+            continue;
+        }
+        let cells = table_cells(line);
+        match &columns {
+            None => columns = Some(cells.iter().map(|c| c.to_lowercase()).collect()),
+            Some(_) if cells.iter().all(|c| is_separator(c)) => {}
+            Some(cols) => row(cols, cells),
+        }
+    }
+    rest
+}

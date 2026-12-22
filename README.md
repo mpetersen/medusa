@@ -222,29 +222,24 @@ Auth Migration/
 
 ### `project.md` Example
 
-Structured data lives in YAML front matter (readable by Obsidian's Properties
-and Dataview); free text lives in the body. People, todos and links live in
-their own sections of the body, in this order: description, `## People`,
-`## Todos`, `## Links`, `## Meetings`. They read naturally in Obsidian, and
-todos are regular Markdown tasks.
+The front matter (readable by Obsidian's Properties and Dataview) holds the
+title, status and tags; everything else lives in sections of the body, in
+this order: description, `## Dates`, `## People`, `## Todos`, `## Links`,
+`## Meetings`. They read naturally in Obsidian, and todos are regular
+Markdown tasks.
 
-People are a list of `Name <email>` (the email is a link in Obsidian and
-easy to copy), with the role and other properties (e.g. `slack`) nested
-below; other properties and lines are kept. Meeting participants are written
-the same way. People in the front matter, in a table
-(`| Name | Email | Role |`) or in the list format of earlier versions are
-read and written as such a list on the next save.
+Dates and people are tables. A person is written as `Name <email>` (the
+email is a link in Obsidian and easy to copy), as are meeting participants.
+Other columns (e.g. `slack`, added in Obsidian) are kept. Earlier formats are
+read and written as these tables on the next save: dates and people in the
+front matter, a `## Persons` heading, the table with Name/Email/Role
+columns, and the list formats.
 
 ```markdown
 ---
 title: Auth Migration
 status: active
 tags: [security, platform]
-dates:
-  - label: testing
-    date: 2027-01-15
-  - label: production
-    date: 2027-03-01
 checkin:
   interval: weekly
 ---
@@ -253,13 +248,19 @@ checkin:
 
 Move all internal services from the legacy auth server to Okta.
 
+## Dates
+
+| What | Date |
+| --- | --- |
+| testing | 2027-01-15 |
+| production | 2027-03-01 |
+
 ## People
 
-- Jane Doe <jane.doe@example.com>
-  - role: architect
-  - slack: U012ABCDEF
-- John Smith <john.smith@example.com>
-  - role: product-manager
+| Who | Role | slack |
+| --- | --- | --- |
+| Jane Doe <jane.doe@example.com> | architect | U012ABCDEF |
+| John Smith <john.smith@example.com> | product-manager | |
 
 ## Todos
 

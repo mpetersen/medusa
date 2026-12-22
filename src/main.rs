@@ -1,6 +1,7 @@
 mod ai;
 mod atlassian;
 mod config;
+mod dates;
 mod ical;
 mod jira;
 mod links;

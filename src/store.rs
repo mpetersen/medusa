@@ -16,8 +16,7 @@ use crate::links::{Link, kind_rank};
 use crate::meetings;
 use crate::paths::write_atomic;
 use crate::project::{
-    FrontMatter, PROJECT_FILE, Person, ProjectDate, ProjectDoc, STATUSES, detect_link_kind,
-    is_valid_date, normalize_tags,
+    PROJECT_FILE, Person, ProjectDoc, STATUSES, detect_link_kind, is_valid_date, normalize_tags,
 };
 use crate::todos::Todo;
 
@@ -460,7 +459,7 @@ impl Store {
                 .collect(),
             todos: doc.todos.into_iter().map(todo_dto).collect(),
             meetings: doc.meetings.into_iter().map(meeting_dto).collect(),
-            dates: front
+            dates: doc
                 .dates
                 .into_iter()
                 .map(|d| DateDto {
@@ -1221,7 +1220,6 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
 /// Applies UI input to a document, keeping unknown properties of existing
 /// people and links (matched by email/name and URL).
 fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
-    let old: FrontMatter = doc.front.clone();
     let old_links = std::mem::take(&mut doc.links);
     doc.front.title = input.title.clone();
     doc.front.status = input.status.clone();
@@ -1266,14 +1264,15 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
             }
         })
         .collect();
-    doc.front.dates = input
+    let old_dates = std::mem::take(&mut doc.dates);
+    doc.dates = input
         .dates
         .iter()
-        .map(|d| ProjectDate {
+        .map(|d| crate::dates::DateEntry {
             label: d.label.clone(),
             date: d.date.clone(),
-            extra: old
-                .dates
+            // Keep other columns (matched by label).
+            extra: old_dates
                 .iter()
                 .find(|o| o.label == d.label)
                 .map(|o| o.extra.clone())
@@ -2089,7 +2088,8 @@ mod tests {
         assert_eq!(labels, vec!["testing", "production"]);
         assert_eq!(p.dates[0].date, "2027-01-15");
         let text = std::fs::read_to_string(dir.path().join("X/project.md")).unwrap();
-        assert!(text.contains("label: testing"), "{text}");
+        assert!(text.contains("\n## Dates\n\n| What | Date |\n| --- | --- |\n| testing | 2027-01-15 |\n| production | 2027-03-01 |\n"), "{text}");
+        assert!(!text.contains("dates:"), "{text}");
         // Unquoted YAML dates (as typed in Obsidian) load as well.
         std::fs::write(
             dir.path().join("X/project.md"),

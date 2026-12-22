@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_norway::Value;
 
+use crate::dates::{self, DateEntry};
 use crate::links::{self, Link};
 use crate::markdown::split_section;
 use crate::meetings::{self, Meeting};
@@ -138,7 +139,9 @@ fn inline_value(value: &Value) -> String {
     }
 }
 
-/// A dated milestone, e.g. `{ label: production, date: 2027-03-01 }`.
+/// A date as stored in the front matter by earlier versions, e.g.
+/// `{ label: production, date: 2027-03-01 }`. Read only: dates are written to
+/// the `## Dates` section (see [`crate::dates`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectDate {
     #[serde(default)]
@@ -168,11 +171,8 @@ pub struct FrontMatter {
     /// Legacy links; moved to the `## Links` section when parsing.
     #[serde(default, deserialize_with = "de_null_vec", skip_serializing)]
     pub links: Vec<LegacyLink>,
-    #[serde(
-        default,
-        deserialize_with = "de_null_vec",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    /// Legacy dates; moved to the `## Dates` section when parsing.
+    #[serde(default, deserialize_with = "de_null_vec", skip_serializing)]
     pub dates: Vec<ProjectDate>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -299,7 +299,11 @@ pub struct ProjectDoc {
     /// Markdown body without the leading `# Title` heading and without the
     /// `## People`, `## Todos`, `## Links` and `## Meetings` sections.
     pub description: String,
-    /// The `## People` section.
+    /// The `## Dates` section.
+    pub dates: Vec<DateEntry>,
+    /// Lines of the dates section that are not dates (kept).
+    pub date_notes: Vec<String>,
+    /// The `## People` section (`## Persons` was written by one earlier version).
     pub people: Vec<Person>,
     /// Lines of the people section that do not belong to a person (kept).
     pub people_notes: Vec<String>,
@@ -348,9 +352,30 @@ impl ProjectDoc {
             .map(|lines| links::parse_section(&lines))
             .unwrap_or_default();
         let (rest, section) = split_section(&rest, "People");
+        let (rest, section) = match section {
+            Some(lines) => (rest, Some(lines)),
+            None => split_section(&rest, "Persons"),
+        };
         let (mut people, people_notes) = section
             .map(|lines| members::parse_section(&lines))
             .unwrap_or_default();
+        let (rest, section) = split_section(&rest, "Dates");
+        let (mut dates, date_notes) = section
+            .map(|lines| dates::parse_section(&lines))
+            .unwrap_or_default();
+        for legacy in std::mem::take(&mut front.dates) {
+            if !dates.iter().any(|d| d.label == legacy.label) {
+                dates.push(DateEntry {
+                    label: legacy.label,
+                    date: legacy.date,
+                    extra: legacy
+                        .extra
+                        .iter()
+                        .map(|(k, v)| (k.clone(), inline_value(v)))
+                        .collect(),
+                });
+            }
+        }
         let (description, section) = split_section(&rest, "Todos");
         let (todos, todo_notes) = section
             .map(|lines| todos::parse_section(&lines))
@@ -372,6 +397,8 @@ impl ProjectDoc {
         Ok(Self {
             front,
             description: description.trim().to_string(),
+            dates,
+            date_notes,
             people,
             people_notes,
             todos,
@@ -393,8 +420,9 @@ impl ProjectDoc {
             out.push_str(description);
             out.push('\n');
         }
-        // Order: description, people, todos, links, meetings.
+        // Order: description, dates, people, todos, links, meetings.
         for section in [
+            dates::render_section(&self.dates, &self.date_notes),
             members::render_section(&self.people, &self.people_notes),
             todos::render_section(&self.todos, &self.todo_notes),
             links::render_section(&self.links, &self.link_notes),
@@ -498,9 +526,14 @@ Move all services to Okta.
         );
         assert!(link.todos[1].done);
         assert_eq!(link.todos[1].completed, "2026-12-21");
-        assert_eq!(doc.front.dates[0].label, "production");
-        assert_eq!(doc.front.dates[0].date, "2027-03-01");
-        assert!(doc.front.dates[0].extra.contains_key("note"));
+        // Legacy front matter dates are moved to the dates section.
+        assert!(doc.front.dates.is_empty());
+        assert_eq!(doc.dates[0].label, "production");
+        assert_eq!(doc.dates[0].date, "2027-03-01");
+        assert_eq!(
+            doc.dates[0].extra,
+            vec![("note".into(), "after freeze".into())]
+        );
         assert!(doc.front.extra.contains_key("checkin"));
         assert!(doc.front.extra.contains_key("aliases"));
         assert_eq!(
@@ -516,13 +549,29 @@ Move all services to Okta.
         assert!(rendered.starts_with("---\ntitle: Auth Migration\n"));
         assert!(rendered.contains("\n---\n\n# Auth Migration\n\nMove all services"));
         assert!(
-            !rendered.contains("links:") && !rendered.contains("people:"),
+            !rendered.contains("links:")
+                && !rendered.contains("people:")
+                && !rendered.contains("dates:"),
             "{rendered}"
         );
         assert!(rendered.ends_with(
-            "- one\n\n## People\n\n- Jane Doe <jane@example.com>\n  - role: architect\n  - slack: U012\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - monitor: true\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n"
+            "- one\n\n## Dates\n\n| What | Date | note |\n| --- | --- | --- |\n| production | 2027-03-01 | after freeze |\n\n## People\n\n| Who | Role | slack |\n| --- | --- | --- |\n| Jane Doe <jane@example.com> | architect | U012 |\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - monitor: true\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n"
         ), "{rendered}");
         assert_eq!(ProjectDoc::parse(&rendered).unwrap(), doc);
+    }
+
+    #[test]
+    fn persons_heading_is_read_and_written_as_people() {
+        let text = "---\ntitle: X\n---\n\n# X\n\n## Persons\n\n| Who | Role |\n| --- | --- |\n| Jane <jane@example.com> | architect |\n";
+        let doc = ProjectDoc::parse(text).unwrap();
+        assert_eq!(doc.people[0].email, "jane@example.com");
+        assert!(doc.description.is_empty());
+        let rendered = doc.render().unwrap();
+        assert!(
+            rendered.contains("\n## People\n\n| Who | Role |\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Persons"));
     }
 
     #[test]
