@@ -643,4 +643,6 @@ li.drop-placeholder {
 }
 .update-badge:hover { text-decoration: none; background: color-mix(in srgb, var(--accent) 22%, var(--panel)); }
 .badge.update { margin-left: 0.5rem; background: var(--accent-soft); color: var(--accent-text); }
+/* Below the settings form and its Save button (not part of the form). */
+#updates { margin-top: 2rem; }
 .update-info p { margin: 0 0 0.4rem; }
