@@ -1982,17 +1982,73 @@ async function viewProject(id) {
   /** Links whose content Medusa can fetch for an AI summary. */
   const canSummarize = (l) => isOnJira(l) || isOnWiki(l) || isSlackLink(l);
 
+  // Summaries are written by background jobs on the server. While one runs,
+  // the link's ✨ pulses; the jobs are checked every 2 s, and when one ends
+  // the button and (unless its popup is open) a message tell the result.
+  const summaryJobs = new Set(p.links.filter((l) => l.summarizing).map((l) => l.url));
+  const summaryPopups = new Set(); // links with an open popup
+  let summaryTimer = null;
+  const linkTitle = (l) => l.title || l.jira?.summary || l.wiki?.title || hostOf(l.url);
+
+  function markSummaryButtons(url) {
+    const l = p.links.find((x) => x.url === url);
+    for (const button of document.querySelectorAll(".ai-summary")) {
+      if (button.dataset.url !== url) continue;
+      button.classList.toggle("summarizing", summaryJobs.has(url));
+      button.classList.toggle("has-summary", !!l?.has_summary);
+      button.title = summaryJobs.has(url) ? "AI summary (being written…)" : l?.has_summary ? "AI summary" : "AI summary (creates one)";
+    }
+  }
+
+  function watchSummaryJobs() {
+    if (summaryTimer || !summaryJobs.size) return;
+    summaryTimer = setInterval(async () => {
+      if (location.hash !== projectHref(currentId)) {
+        clearInterval(summaryTimer);
+        summaryTimer = null;
+        return;
+      }
+      let jobs;
+      try {
+        jobs = await api("GET", `/api/project/summary/jobs?id=${enc(currentId)}`);
+      } catch {
+        return; // e.g. restarting: try again
+      }
+      for (const url of [...summaryJobs]) {
+        const job = jobs.find((j) => j.url === url);
+        if (job && !job.done) continue;
+        summaryJobs.delete(url);
+        const l = p.links.find((x) => x.url === url);
+        if (l) {
+          l.summarizing = false;
+          if (job && !job.error) l.has_summary = true;
+        }
+        markSummaryButtons(url);
+        if (!summaryPopups.has(url)) {
+          const name = l ? linkTitle(l) : url;
+          if (job?.error) toast(`No summary of "${name}": ${job.error}`, "error");
+          else toast(`The AI summary of "${name}" is ready`);
+        }
+      }
+      if (!summaryJobs.size) {
+        clearInterval(summaryTimer);
+        summaryTimer = null;
+      }
+    }, 2000);
+  }
+  watchSummaryJobs();
+
   /**
    * The AI summary of a link, in a popup: the stored one, else a new one is
-   * written (the content is fetched and given to the AI). "Refresh" writes
-   * a new one.
+   * written in the background (the popup can be closed meanwhile; ✨ pulses
+   * on the page). While it is written, the popup shows the steps, the
+   * model's thinking and the answer so far. "Refresh" writes a new one.
    */
-  async function openSummary(l, li) {
+  async function openSummary(l) {
     const body = h("div", { class: "summary-body" });
     const meta = h("p", { class: "muted small summary-meta" });
-    const refresh = h("button", { type: "button", class: "button", onclick: () => write(true) }, "↻ Refresh");
+    const refresh = h("button", { type: "button", class: "button", onclick: () => start(true) }, "↻ Refresh");
     const close = h("button", { type: "button", class: "button primary", onclick: () => dialog.close() }, "Close");
-    const label = l.title || l.jira?.summary || l.wiki?.title || hostOf(l.url);
     const dialog = h(
       "dialog",
       { class: "dialog summary-dialog" },
@@ -2000,22 +2056,24 @@ async function viewProject(id) {
         "div",
         { class: "form" },
         h("h2", {}, "AI summary"),
-        h("p", { class: "summary-source" }, externalLink(l.url, label)),
+        h("p", { class: "summary-source" }, externalLink(l.url, linkTitle(l))),
         body,
         meta,
         h("div", { class: "actions end" }, readOnly ? null : refresh, close),
       ),
     );
-    const hadSummary = !!l.has_summary;
+    let poll = null;
+    let watched = false; // a job ran while this popup was open
+    let thinkingOpen = true; // the user may fold the thinking away
+    const stopPolling = () => {
+      clearInterval(poll);
+      poll = null;
+    };
+    summaryPopups.add(l.url);
     dialog.addEventListener("close", () => {
+      stopPolling();
+      summaryPopups.delete(l.url);
       dialog.remove();
-      // A new summary: mark the link's button. The page may have been
-      // rendered again meanwhile (e.g. JIRA data arrived), so render it
-      // again unless something is being edited.
-      if (l.has_summary && !hadSummary) {
-        if (!openEditors && !inflight && !pending) render();
-        else li?.show();
-      }
     });
     dialog.addEventListener("click", (e) => {
       if (e.target === dialog) dialog.close(); // backdrop
@@ -2024,60 +2082,123 @@ async function viewProject(id) {
     dialog.showModal();
     close.focus();
 
-    const show = (summary) => {
-      body.replaceChildren(h("div", { class: "summary-text" }, renderMarkdown(summary.text)));
-      meta.replaceChildren(
-        `Written ${summary.created} by ${summary.model || "the AI"}. Stored in `,
-        h("code", { class: "path-code" }, summary.path || `summaries/${summary.file}`),
-        ".",
-      );
-      l.has_summary = true;
-    };
-    const problem = (message, toSettings) =>
+    const problem = (message, { toSettings = false, retry = false } = {}) => {
+      meta.replaceChildren();
       body.replaceChildren(
         h(
           "div",
           { class: "notice warn" },
           message,
-          toSettings
-            ? h("div", {}, h("a", { href: "#/settings", onclick: () => dialog.close() }, "Set up the AI in Settings → AI"))
-            : null,
+          toSettings ? h("div", {}, h("a", { href: "#/settings", onclick: () => dialog.close() }, "Set up the AI in Settings → AI")) : null,
+          retry && !readOnly ? h("div", {}, h("button", { type: "button", class: "link-button inline", onclick: () => start(true) }, "Try again")) : null,
         ),
       );
+    };
 
-    async function write(again) {
-      if (!st.ai?.ready) return problem(st.ai?.problem ? `The AI is not working yet: ${st.ai.problem}.` : "No AI is set up yet.", true);
-      if (readOnly) return problem("Archived projects are read-only: no new summaries.");
-      refresh.disabled = true;
-      meta.replaceChildren();
-      body.replaceChildren(
-        h(
-          "div",
-          { class: "summary-progress" },
-          h("span", { class: "spinner", "aria-hidden": "true" }),
-          h(
-            "div",
-            {},
-            h("strong", {}, again ? "Writing a new summary…" : "Writing the summary…"),
-            h("div", { class: "muted small" }, `Fetching the ${{ jira: "issue", wiki: "page", slack: "messages" }[l.kind] || "content"} and asking ${st.ai.label}. This can take a minute.`),
-          ),
-        ),
+    function showSummary(summary, note) {
+      refresh.disabled = false;
+      body.replaceChildren(note ? h("p", { class: "notice warn small" }, note) : null, h("div", { class: "summary-text" }, renderMarkdown(summary.text)));
+      meta.replaceChildren(
+        `Written ${summary.created} by ${summary.model || "the AI"}. Stored in `,
+        h("code", { class: "path-code" }, summary.path || `summaries/${summary.file}`),
+        ".",
       );
+    }
+
+    /** A job at work: its step, the model's thinking and the answer so far. */
+    function showJob(job) {
+      refresh.disabled = true;
+      meta.replaceChildren(`Started ${relativeTime(job.started_at)}. You can close this window; the summary is written in the background.`);
+      const previous = body.querySelector(".summary-thinking");
+      const atBottom = !previous || previous.scrollTop + previous.clientHeight >= previous.scrollHeight - 8;
+      const thinking = job.thinking
+        ? h(
+            "details",
+            {
+              class: "summary-thinking-box",
+              open: thinkingOpen,
+              ontoggle: (e) => (thinkingOpen = e.currentTarget.open),
+            },
+            h("summary", {}, "Thinking"),
+            h("pre", { class: "summary-thinking" }, job.thinking),
+          )
+        : null;
+      body.replaceChildren(
+        h("div", { class: "summary-progress" }, h("span", { class: "spinner", "aria-hidden": "true" }), h("strong", {}, `${job.step}…`)),
+        thinking,
+        job.answer ? h("div", { class: "summary-text partial" }, renderMarkdown(job.answer)) : null,
+      );
+      const pre = body.querySelector(".summary-thinking");
+      if (pre && atBottom) pre.scrollTop = pre.scrollHeight;
+    }
+
+    /** Shows the current state; returns whether a job is still running. */
+    async function update() {
+      const state = await api("GET", `/api/project/summary?id=${enc(currentId)}&url=${enc(l.url)}`);
+      const job = state.job;
+      if (job && !job.done) {
+        watched = true;
+        showJob(job);
+        return true;
+      }
+      if (job?.error && watched) {
+        if (state.summary) showSummary(state.summary, `A new summary could not be written: ${job.error}`);
+        else problem(`No summary: ${job.error}`, { retry: true });
+      } else if (state.summary) {
+        showSummary(state.summary);
+      } else if (job?.error) {
+        problem(`The last attempt failed: ${job.error}`, { retry: true });
+      } else {
+        return null; // nothing yet
+      }
+      l.has_summary = !!state.summary || l.has_summary;
+      return false;
+    }
+
+    function startPolling() {
+      stopPolling();
+      poll = setInterval(async () => {
+        try {
+          if (!(await update())) stopPolling();
+        } catch (e) {
+          stopPolling();
+          problem(e.message);
+        }
+      }, 700);
+    }
+
+    async function start(again) {
+      if (!st.ai?.ready) return problem(st.ai?.problem ? `The AI is not working yet: ${st.ai.problem}.` : "No AI is set up yet.", { toSettings: true });
+      if (readOnly) return problem("Archived projects are read-only: no new summaries.");
       try {
-        show(await api("POST", `/api/project/summary?id=${enc(currentId)}`, { url: l.url, kind: l.kind, title: l.title, refresh: again }));
+        const state = await api("POST", `/api/project/summary?id=${enc(currentId)}`, {
+          url: l.url,
+          kind: l.kind,
+          title: l.title,
+          refresh: again,
+        });
+        if (state.job && !state.job.done) {
+          watched = true;
+          summaryJobs.add(l.url);
+          markSummaryButtons(l.url);
+          watchSummaryJobs();
+          showJob(state.job);
+          startPolling();
+        } else if (state.summary) {
+          showSummary(state.summary);
+        }
       } catch (e) {
-        problem(`No summary: ${e.message}`, false);
-      } finally {
-        refresh.disabled = false;
+        problem(`No summary: ${e.message}`, { toSettings: !st.ai?.ready });
       }
     }
 
+    body.replaceChildren(h("div", { class: "summary-progress" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Loading…"));
     try {
-      const stored = await api("GET", `/api/project/summary?id=${enc(currentId)}&url=${enc(l.url)}`);
-      if (stored) show(stored);
-      else await write(false);
+      const running = await update();
+      if (running) startPolling();
+      else if (running === null) await start(false);
     } catch (e) {
-      problem(e.message, false);
+      problem(e.message);
     }
   }
 
@@ -2108,11 +2229,12 @@ async function viewProject(id) {
               "button",
               {
                 type: "button",
-                class: `icon-button edit ai-summary ${l.has_summary ? "has-summary" : ""}`,
-                title: l.has_summary ? "AI summary" : "AI summary (creates one)",
+                class: `icon-button edit ai-summary ${l.has_summary ? "has-summary" : ""} ${summaryJobs.has(l.url) ? "summarizing" : ""}`,
+                "data-url": l.url,
+                title: summaryJobs.has(l.url) ? "AI summary (being written…)" : l.has_summary ? "AI summary" : "AI summary (creates one)",
                 "aria-label": "AI summary",
                 onmousedown: (e) => e.preventDefault(),
-                onclick: () => openSummary(l, row()),
+                onclick: () => openSummary(l),
               },
               "✨",
             )

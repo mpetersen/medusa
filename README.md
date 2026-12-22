@@ -608,6 +608,12 @@ the content and asks the AI:
 - Slack: the whole thread (links to a thread or message), else the
   conversation's last 14 days.
 
+A summary is written in the background: the popup can be closed (or the
+page left) meanwhile; ✨ pulses on the link until it is done, and a message
+says when it is ready. While it is written, the popup shows the current
+step, the model's thinking (if it shows it, e.g. reasoning models on Ollama
+or MLX) and the answer as it streams in.
+
 Summaries are stored in the project's `summaries/` folder, one Markdown file
 per link, named after its title and a short hash of the URL (the URL in the
 front matter identifies the summary). An existing summary is shown, not

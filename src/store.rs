@@ -114,6 +114,10 @@ pub struct LinkDto {
     /// An AI summary of the link exists (output only).
     #[serde(default, skip_deserializing)]
     pub has_summary: bool,
+    /// An AI summary of the link is being written (output only; set by the
+    /// server).
+    #[serde(default, skip_deserializing)]
+    pub summarizing: bool,
 }
 
 /// A meeting (from an Outlook invitation), see [`crate::meetings`].
@@ -451,6 +455,7 @@ impl Store {
                     wiki: None,
                     slack: None,
                     has_summary: false,
+                    summarizing: false,
                 })
                 .collect(),
             todos: doc.todos.into_iter().map(todo_dto).collect(),

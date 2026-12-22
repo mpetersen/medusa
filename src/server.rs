@@ -1,6 +1,6 @@
 //! Embedded web server: JSON API plus the static web UI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -53,9 +53,8 @@ pub struct AppState {
     slack_state: RwLock<slack::State>,
     /// Result of the last check for a newer version.
     update: RwLock<update::Info>,
-    /// Summaries being written (project id and link URL), so that a link is
-    /// not summarized twice at the same time.
-    summarizing: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// AI summaries being written (and recently written).
+    summary_jobs: SummaryJobs,
 }
 
 type Shared = Arc<AppState>;
@@ -69,7 +68,7 @@ pub async fn run(home: MedusaHome) -> Result<()> {
     let state = Arc::new(AppState {
         slack_state: RwLock::new(slack_state),
         update: RwLock::new(update::Info::default()),
-        summarizing: Default::default(),
+        summary_jobs: Default::default(),
         jira_cache: RwLock::new(jira_cache),
         wiki_cache: RwLock::new(wiki_cache),
         home,
@@ -148,6 +147,7 @@ pub fn router(state: Shared) -> Router {
             "/api/project/summary",
             get(get_summary).post(create_summary),
         )
+        .route("/api/project/summary/jobs", get(summary_jobs))
         .route("/api/ai/test", post(test_ai))
         .route("/api/secrets/ai_api_key", axum::routing::put(put_ai_key))
         .route("/api/project/delete", post(delete_project))
@@ -467,6 +467,9 @@ async fn annotate(state: &AppState, mut project: Project) -> Json<Project> {
     let wiki_cache = state.wiki_cache.read().await;
     let slack_state = state.slack_state.read().await;
     project.loaded_at = now_millis();
+    for link in &mut project.links {
+        link.summarizing = state.job(&project.id, &link.url).is_some_and(|j| !j.done);
+    }
     mark_slack_todo_sources(&mut project.links, &slack_state);
     for link in &mut project.links {
         if link.kind == "slack" {
@@ -862,6 +865,55 @@ async fn archive_project(
 }
 
 // --- AI summaries of links ------------------------------------------------------
+//
+// A summary is written by a background job (closing the popup or leaving
+// the page does not stop it). Its progress — the current step, the model's
+// thinking and the answer so far — is kept in memory and polled by the UI.
+
+/// A summary being written, or written recently (kept for a while so that
+/// the UI can show the result or the error).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SummaryJob {
+    url: String,
+    title: String,
+    /// What the job does now, e.g. "Fetching the issue".
+    step: String,
+    /// The model's reasoning so far (if it shows it).
+    thinking: String,
+    /// The answer so far.
+    answer: String,
+    done: bool,
+    /// Why it failed (when done).
+    error: String,
+    /// Unix seconds.
+    started_at: u64,
+    finished_at: u64,
+}
+
+/// Jobs by project id and link URL.
+type SummaryJobs = std::sync::Mutex<HashMap<(String, String), SummaryJob>>;
+
+/// Finished jobs are forgotten after this many seconds.
+const KEEP_FINISHED_JOBS: u64 = 600;
+
+impl AppState {
+    fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), SummaryJob>> {
+        let mut jobs = self.summary_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_secs();
+        jobs.retain(|_, j| !j.done || now.saturating_sub(j.finished_at) < KEEP_FINISHED_JOBS);
+        jobs
+    }
+
+    fn job(&self, id: &str, url: &str) -> Option<SummaryJob> {
+        self.jobs().get(&(id.to_string(), url.to_string())).cloned()
+    }
+
+    fn update_job(&self, id: &str, url: &str, f: impl FnOnce(&mut SummaryJob)) {
+        if let Some(job) = self.jobs().get_mut(&(id.to_string(), url.to_string())) {
+            f(job);
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct SummaryQuery {
@@ -870,13 +922,67 @@ struct SummaryQuery {
     url: String,
 }
 
-/// The stored summary of a link (`null` if there is none).
+#[derive(Serialize)]
+struct SummaryState {
+    /// The stored summary, if any.
+    summary: Option<SummaryResult>,
+    /// The job writing a (new) summary, if one runs or ran recently.
+    job: Option<SummaryJob>,
+}
+
+#[derive(Serialize)]
+struct SummaryResult {
+    #[serde(flatten)]
+    summary: crate::summaries::Summary,
+    /// Where it is stored, for display.
+    path: String,
+}
+
+fn summary_result(dir: &std::path::Path, summary: crate::summaries::Summary) -> SummaryResult {
+    SummaryResult {
+        path: dir
+            .join(crate::summaries::SUMMARIES_DIR)
+            .join(&summary.file)
+            .display()
+            .to_string(),
+        summary,
+    }
+}
+
+/// The stored summary of a link and the job writing one, if any.
 async fn get_summary(
     State(state): State<Shared>,
     Query(q): Query<SummaryQuery>,
-) -> ApiResult<Option<crate::summaries::Summary>> {
+) -> ApiResult<SummaryState> {
     let dir = store(&state).await?.project_dir(&q.id)?;
-    Ok(Json(crate::summaries::find(&dir, &q.url)))
+    Ok(Json(SummaryState {
+        summary: crate::summaries::find(&dir, &q.url).map(|s| summary_result(&dir, s)),
+        job: state.job(&q.id, &q.url),
+    }))
+}
+
+#[derive(Serialize)]
+struct JobInfo {
+    url: String,
+    done: bool,
+    error: String,
+}
+
+/// The summary jobs of a project (running and recently finished), for the
+/// project page.
+async fn summary_jobs(State(state): State<Shared>, Query(q): Query<IdQuery>) -> Json<Vec<JobInfo>> {
+    Json(
+        state
+            .jobs()
+            .iter()
+            .filter(|((id, _), _)| *id == q.id)
+            .map(|(_, j)| JobInfo {
+                url: j.url.clone(),
+                done: j.done,
+                error: j.error.clone(),
+            })
+            .collect(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -892,73 +998,95 @@ struct SummaryInput {
     refresh: bool,
 }
 
-#[derive(Serialize)]
-struct SummaryResult {
-    #[serde(flatten)]
-    summary: crate::summaries::Summary,
-    /// Where it is stored, for display.
-    path: String,
-}
-
-/// Returns the summary of a link, writing it first if there is none (or if
-/// asked to): fetches the link's content and asks the AI.
+/// Starts writing a summary of a link in the background, unless there is
+/// one already (and no refresh was asked for) or a job runs for it. Returns
+/// the same as `GET`.
 async fn create_summary(
     State(state): State<Shared>,
     Query(q): Query<IdQuery>,
     Json(input): Json<SummaryInput>,
-) -> Result<Json<SummaryResult>, ApiError> {
+) -> ApiResult<SummaryState> {
     let store = store(&state).await?;
     let project = store.load(&q.id)?;
     let dir = store.project_dir(&q.id)?;
-    let path = |s: &crate::summaries::Summary| {
-        dir.join(crate::summaries::SUMMARIES_DIR)
-            .join(&s.file)
-            .display()
-            .to_string()
-    };
-    if !input.refresh
-        && let Some(existing) = crate::summaries::find(&dir, &input.url)
-    {
-        return Ok(Json(SummaryResult {
-            path: path(&existing),
-            summary: existing,
+    let url = input.url.trim().to_string();
+    let stored = crate::summaries::find(&dir, &url);
+    let running = state.job(&q.id, &url).filter(|j| !j.done);
+    if running.is_some() || (stored.is_some() && !input.refresh) {
+        return Ok(Json(SummaryState {
+            summary: stored.map(|s| summary_result(&dir, s)),
+            job: running,
         }));
     }
     if project.archived {
         return Err(StoreError::Invalid("archived projects are read-only".into()).into());
     }
-    let key = (q.id.clone(), input.url.clone());
-    if !state.summarizing.lock().expect("lock").insert(key.clone()) {
-        return Err(StoreError::Conflict("this link is being summarized already".into()).into());
+    let config = state.config.read().await.clone();
+    if let Some(problem) = crate::ai::setup_problem(&state.home, &config.ai) {
+        return Err(StoreError::Conflict(problem).into());
     }
-    let result = summarize(&state, &dir, &input).await;
-    state.summarizing.lock().expect("lock").remove(&key);
-    let summary = result.map_err(|e| {
-        crate::log::warn("ai", &format!("summarizing {}: {e:#}", input.url));
-        StoreError::Conflict(format!("{e:#}"))
-    })?;
-    Ok(Json(SummaryResult {
-        path: path(&summary),
-        summary,
+    let job = SummaryJob {
+        url: url.clone(),
+        title: input.title.trim().to_string(),
+        step: "Starting".into(),
+        started_at: now_secs(),
+        ..Default::default()
+    };
+    state
+        .jobs()
+        .insert((q.id.clone(), url.clone()), job.clone());
+    let worker = state.clone();
+    let id = q.id.clone();
+    let job_dir = dir.clone();
+    tokio::spawn(async move {
+        let result = summarize(&worker, &id, &job_dir, &input, &config).await;
+        if let Err(e) = &result {
+            crate::log::warn("ai", &format!("summarizing {}: {e:#}", input.url));
+        }
+        worker.update_job(&id, input.url.trim(), |job| {
+            job.done = true;
+            job.finished_at = now_secs();
+            match result {
+                Ok(_) => job.step = "Done".into(),
+                Err(e) => {
+                    job.step = "Failed".into();
+                    job.error = format!("{e:#}");
+                }
+            }
+        });
+    });
+    Ok(Json(SummaryState {
+        summary: stored.map(|s| summary_result(&dir, s)),
+        job: Some(job),
     }))
 }
 
+/// The job: fetches the link's content, asks the AI (reporting its progress
+/// into the job) and stores the summary.
 async fn summarize(
-    state: &AppState,
+    state: &Shared,
+    id: &str,
     dir: &std::path::Path,
     input: &SummaryInput,
+    config: &Config,
 ) -> Result<crate::summaries::Summary> {
-    let config = state.config.read().await.clone();
-    if let Some(problem) = crate::ai::setup_problem(&state.home, &config.ai) {
-        bail!("{problem}");
-    }
     let home = state.home.clone();
     let url = input.url.trim().to_string();
     let kind = input.kind.clone();
     let fallback_title = input.title.trim().to_string();
-    let worker_config = config.clone();
+    let config = config.clone();
+    let worker = state.clone();
+    let job_id = id.to_string();
+    let label = crate::ai::label(&config.ai);
+    let model = label.clone();
     let (title, text) = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
-        let config = worker_config;
+        let step = |s: &str| worker.update_job(&job_id, &url, |j| j.step = s.to_string());
+        step(match kind.as_str() {
+            "jira" => "Fetching the issue from JIRA",
+            "wiki" => "Fetching the page from the wiki",
+            "slack" => "Fetching the messages from Slack",
+            _ => "Fetching the content",
+        });
         let (title, content) = match kind.as_str() {
             "jira" => {
                 let key = jira::issue_key(&url)
@@ -1002,8 +1130,27 @@ async fn summarize(
         } else {
             fallback_title
         };
+        worker.update_job(&job_id, &url, |j| {
+            j.title = title.clone();
+            j.step = format!(
+                "Asking {label} ({} characters of content)",
+                content.chars().count()
+            );
+        });
         let (system, task) = crate::summaries::prompt(&kind, &title, &url, &content);
-        let text = crate::ai::complete(&home, &config.ai, &system, &task)?;
+        let report = |p: &crate::ai::Progress| {
+            worker.update_job(&job_id, &url, |j| {
+                j.thinking = p.thinking.clone();
+                j.answer = p.answer.clone();
+                j.step = if p.answer.is_empty() {
+                    format!("{label} is thinking")
+                } else {
+                    format!("{label} is writing")
+                };
+            });
+        };
+        let text = crate::ai::complete(&home, &config.ai, &system, &task, &report)?;
+        step("Saving");
         Ok((title, text))
     })
     .await??;
@@ -1012,7 +1159,7 @@ async fn summarize(
         title,
         kind: input.kind.clone(),
         created: now_local(),
-        model: crate::ai::label(&config.ai),
+        model,
         text,
         ..Default::default()
     };
@@ -1065,6 +1212,7 @@ async fn test_ai(
             &ai,
             "You are a connection test. Answer with one short sentence.",
             "Say hello and name the model you are.",
+            &|_| {},
         )
     })
     .await?
