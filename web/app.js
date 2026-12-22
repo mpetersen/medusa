@@ -1575,7 +1575,7 @@ async function viewProject(id) {
     const box = h("div", { class: "tag-editor" }, chips);
     if (readOnly) return box;
 
-    const addButton = h("button", { type: "button", class: "tag add reveal-action", onclick: () => startAdding() }, "+ tag");
+    const addButton = h("button", { type: "button", class: "tag add reveal-action", onclick: () => startAdding() }, "+ Add tag");
     box.append(addButton);
 
     function startAdding() {
