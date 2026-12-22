@@ -92,7 +92,7 @@ function mailLink(email, text = email, cls) {
 /**
  * A modal dialog with a message and buttons. Resolves to the `value` of the
  * chosen button, or null (Esc, backdrop, Cancel).
- * choices: [{ label, value, primary }]; cancelLabel: the button that resolves to null.
+ * choices: [{ label, value, primary, danger }]; cancelLabel: the button that resolves to null.
  */
 function choose({ title, body, choices, cancelLabel = "Cancel" }) {
   return new Promise((resolve) => {
@@ -114,7 +114,7 @@ function choose({ title, body, choices, cancelLabel = "Cancel" }) {
               "button",
               {
                 type: "button",
-                class: `button ${c.primary ? "primary" : ""}`,
+                class: `button ${c.primary ? "primary" : ""} ${c.danger ? "danger" : ""}`,
                 onclick: () => {
                   result = c.value;
                   dialog.close();
@@ -136,6 +136,72 @@ function choose({ title, body, choices, cancelLabel = "Cancel" }) {
     document.body.append(dialog);
     dialog.showModal();
     dialog.querySelector(".button.primary")?.focus();
+  });
+}
+
+/**
+ * Asks for a confirmation (in-page, not the browser's confirm()).
+ * Resolves to true or false.
+ */
+async function confirmDialog(title, message, { confirmLabel = "OK", danger = false } = {}) {
+  const body = typeof message === "string" ? h("p", {}, message) : message;
+  return (await choose({ title, body, choices: [{ label: confirmLabel, value: true, primary: true, danger }] })) === true;
+}
+
+/**
+ * Asks for a line of text (in-page, not the browser's prompt()). Resolves to
+ * the trimmed text, or null when cancelled. `validate(text)` may return an
+ * error message, which keeps the dialog open.
+ */
+function askText({ title, message, label, value = "", placeholder = "", confirmLabel = "OK", validate = () => null }) {
+  return new Promise((resolve) => {
+    let result = null;
+    const input = h("input", { type: "text", value, placeholder, autocomplete: "off" });
+    const error = h("p", { class: "notice error small hidden", role: "alert" });
+    const dialog = h(
+      "dialog",
+      { class: "dialog" },
+      h(
+        "form",
+        {
+          class: "form",
+          onsubmit: (e) => {
+            e.preventDefault();
+            const text = input.value.trim();
+            const problem = validate(text);
+            if (problem) {
+              error.textContent = problem;
+              error.classList.remove("hidden");
+              input.focus();
+              return;
+            }
+            result = text;
+            dialog.close();
+          },
+        },
+        h("h2", {}, title),
+        message ? h("p", { class: "muted small" }, message) : null,
+        h("label", {}, label, input),
+        error,
+        h(
+          "div",
+          { class: "actions end" },
+          h("button", { type: "button", class: "button", onclick: () => dialog.close() }, "Cancel"),
+          h("button", { type: "submit", class: "button primary" }, confirmLabel),
+        ),
+      ),
+    );
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(result);
+    });
+    dialog.addEventListener("click", (e) => {
+      if (e.target === dialog) dialog.close(); // backdrop
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    input.focus();
+    input.select();
   });
 }
 
@@ -1126,7 +1192,15 @@ function projectCard(p, onTag, { showGroup = false } = {}) {
 }
 
 async function newGroup() {
-  const path = prompt("New group (use / for nesting, e.g. Platform/Identity):");
+  const input = await askText({
+    title: "New group",
+    label: "Name",
+    placeholder: "e.g. Platform/Identity",
+    message: "Use / for nesting.",
+    confirmLabel: "Create group",
+    validate: (v) => (v.replace(/^\/+|\/+$/g, "") ? null : "Enter a name"),
+  });
+  const path = input?.replace(/^\/+|\/+$/g, "");
   if (!path) return;
   try {
     await api("POST", "/api/groups", { path });
@@ -1138,8 +1212,15 @@ async function newGroup() {
 }
 
 async function renameGroup(from) {
-  const input = prompt(`Rename group ${from} (use / for nesting; projects and subgroups move along):`, from);
-  const to = input?.trim().replace(/^\/+|\/+$/g, "");
+  const input = await askText({
+    title: `Rename ${from}`,
+    label: "New name",
+    value: from,
+    message: "Use / for nesting. Its projects and subgroups move along.",
+    confirmLabel: "Rename",
+    validate: (v) => (v.replace(/^\/+|\/+$/g, "") ? null : "Enter a name"),
+  });
+  const to = input?.replace(/^\/+|\/+$/g, "");
   if (!to || to === from) return;
   try {
     await api("POST", "/api/groups/rename", { from, to });
@@ -1152,7 +1233,7 @@ async function renameGroup(from) {
 }
 
 async function deleteGroup(path) {
-  if (!confirm(`Delete the empty group ${path}?`)) return;
+  if (!(await confirmDialog(`Delete ${path}?`, `The group is empty; its folder is deleted.`, { confirmLabel: "Delete group", danger: true }))) return;
   try {
     await api("POST", "/api/groups/delete", { path });
     state.filter.group = "";
@@ -1574,7 +1655,7 @@ async function viewProject(id) {
    *       sortable (default true): rows can be reordered by drag and drop,
  *       committed(value) (optional): called after an edited or new item was stored,
  *       removed(item) (optional): called after an item was removed (before saving),
- *       confirmRemove(item) (optional): false keeps the item,
+ *       confirmRemove(item) (optional): false (or a promise of false) keeps the item,
    *       groups (optional): { of(item) -> key, label(key), order: [key] } shows items
    *       grouped under headings (display only; the stored order is kept)
    */
@@ -1627,8 +1708,8 @@ async function viewProject(id) {
                         title: `Remove ${opts.noun}`,
                         "aria-label": `Remove ${opts.noun}`,
                         onmousedown: (e) => e.preventDefault(),
-                        onclick: () => {
-                          if (opts.confirmRemove && !opts.confirmRemove(current)) return;
+                        onclick: async () => {
+                          if (opts.confirmRemove && !(await opts.confirmRemove(current))) return;
                           items.set(items.get().filter((x) => x !== current));
                           opts.removed?.(current);
                           li.remove();
@@ -2594,7 +2675,10 @@ async function viewProject(id) {
       confirmRemove: (m) => {
         const files = m.attachments.filter((a) => !a.url).length;
         const extra = files ? ` Its ${files} attached file${files === 1 ? " is" : "s are"} deleted as well.` : "";
-        return confirm(`Delete the meeting "${m.title}" (${formatDate(m.date)}) and its todos?${extra}`);
+        return confirmDialog(`Delete "${m.title}"?`, `The meeting of ${formatDate(m.date)} and its todos are deleted.${extra}`, {
+          confirmLabel: "Delete meeting",
+          danger: true,
+        });
       },
       isEmpty: (v) => !v.title && !v.description && !v.participants.length && !v.todos.length,
       validate: (v) =>
@@ -2866,7 +2950,13 @@ async function viewProject(id) {
         class: "button",
         onclick: async () => {
           const action = p.archived ? "unarchive" : "archive";
-          if (!p.archived && !confirm(`Archive "${p.title}"? It will be moved to the archive folder.`)) return;
+          if (
+            !p.archived &&
+            !(await confirmDialog(`Archive "${p.title}"?`, "The project is moved to the archive folder and becomes read-only. You can unarchive it at any time.", {
+              confirmLabel: "Archive",
+            }))
+          )
+            return;
           try {
             await chain;
             const moved = await api("POST", `/api/project/${action}?id=${enc(currentId)}`, {});
@@ -2897,7 +2987,7 @@ async function viewProject(id) {
               h("p", {}, h("code", { class: "path-code" }, folder)),
               h("p", { class: "muted small" }, "You can restore it from the trash."),
             ],
-            choices: [{ label: "Move to trash", value: true, primary: true }],
+            choices: [{ label: "Move to trash", value: true, primary: true, danger: true }],
           });
           if (!ok) return;
           try {
@@ -3071,7 +3161,12 @@ function updatesPanel() {
   }
   async function updateNow() {
     const target = state.status.update.latest;
-    if (!confirm(`Update Medusa to ${target}? The installer is downloaded again and Medusa restarts; your settings and projects are kept.`)) return;
+    if (
+      !(await confirmDialog(`Update Medusa to ${target}?`, "The installer is downloaded again and Medusa restarts. Your settings and projects are kept.", {
+        confirmLabel: "Update",
+      }))
+    )
+      return;
     const from = state.status.version;
     try {
       await api("POST", "/api/update", {});
@@ -3372,7 +3467,8 @@ async function viewSettings() {
 
   async function removeSlackToken(index, me) {
     const name = me?.url ? hostOf(me.url) : `token ${index + 1}`;
-    if (!confirm(`Remove the Slack token for ${name}?`)) return;
+    if (!(await confirmDialog(`Remove the Slack token for ${name}?`, "Slack links of this workspace are no longer fetched or monitored until you add a token again.", { confirmLabel: "Remove token", danger: true })))
+      return;
     try {
       await api("POST", "/api/slack/tokens/remove", { index });
       toast("Slack token removed");
@@ -3384,7 +3480,8 @@ async function viewSettings() {
   }
 
   async function removeWikiToken() {
-    if (!confirm("Remove the stored wiki token?")) return;
+    if (!(await confirmDialog("Remove the wiki token?", "Wiki pages are no longer fetched until you add a token again (unless the wiki uses the JIRA credentials).", { confirmLabel: "Remove token", danger: true })))
+      return;
     try {
       await api("PUT", "/api/secrets/wiki_token", { value: "" });
       toast("Wiki token removed");
@@ -3395,7 +3492,8 @@ async function viewSettings() {
   }
 
   async function removeJiraToken() {
-    if (!confirm("Remove the stored JIRA token?")) return;
+    if (!(await confirmDialog("Remove the JIRA token?", "JIRA issues are no longer fetched until you add a token again.", { confirmLabel: "Remove token", danger: true })))
+      return;
     try {
       await api("PUT", "/api/secrets/jira_token", { value: "" });
       toast("JIRA token removed");
