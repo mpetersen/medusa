@@ -399,12 +399,13 @@ function makeSortable(list, { moved, canSwap = () => true }) {
     // A box in the row's place, a bit taller than a one-line row at most.
     placeholder = h("li", { class: "drop-placeholder", "aria-hidden": "true" });
     placeholder.style.height = `${Math.max(40, Math.min(dragged.offsetHeight, 64))}px`;
-    // After the browser took the drag image: then the row makes room.
-    requestAnimationFrame(() => {
+    // After the browser took the drag image and started the drag (changing
+    // the page during dragstart can cancel it in Chrome): the row makes room.
+    setTimeout(() => {
       if (!dragged || !placeholder) return;
       if (!placeholder.isConnected) dragged.before(placeholder);
       dragged.classList.add("drag-hidden");
-    });
+    }, 0);
   });
   function onDragOver(e) {
     if (!dragged || !placeholder) return;
@@ -725,12 +726,14 @@ function parseOutlookText(text) {
 // takes them (meetings); elsewhere they are ignored instead of being opened by
 // the browser. Drags inside the page (reordering rows) start a dragstart here.
 let internalDrag = false;
-window.addEventListener("dragstart", () => (internalDrag = true));
-window.addEventListener("dragend", () => (internalDrag = false));
+// Capture phase: the lists stop the propagation of their dragstart.
+window.addEventListener("dragstart", () => (internalDrag = true), true);
+window.addEventListener("dragend", () => (internalDrag = false), true);
 const isExternal = (e) => !internalDrag && !!e.dataTransfer;
 const hasFiles = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
 window.addEventListener("dragover", (e) => {
-  if (!isExternal(e) || (!state.fileDrop && !hasFiles(e))) return;
+  // Handled by the page (e.g. reordering rows): leave its drop effect alone.
+  if (e.defaultPrevented || !isExternal(e) || (!state.fileDrop && !hasFiles(e))) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = state.fileDrop ? "copy" : "none";
   if (!state.fileDrop) return;
@@ -739,7 +742,7 @@ window.addEventListener("dragover", (e) => {
   state.fileDragTimer = setTimeout(() => document.body.classList.remove("dragging-files"), 200);
 });
 window.addEventListener("drop", (e) => {
-  if (!isExternal(e) || (!state.fileDrop && !hasFiles(e))) return;
+  if (e.defaultPrevented || !isExternal(e) || (!state.fileDrop && !hasFiles(e))) return;
   e.preventDefault();
   document.body.classList.remove("dragging-files");
   if (!state.fileDrop) return;
