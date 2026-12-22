@@ -727,8 +727,10 @@ Main views:
   Archived projects are read-only; they can be deleted ("Delete…"), which
   moves the project folder with everything in it to the system trash
   (Linux: the desktop's trash, restorable from the file manager; macOS: the
-  Trash, restorable with Finder's "Put Back", also for folders in iCloud
-  Drive). "Open in Obsidian" opens the project's
+  Trash, restorable with Finder's "Put Back"), or deletes it permanently.
+  Where the trash refuses the folder (e.g. on macOS for folders in OneDrive
+  or iCloud Drive), Medusa offers to delete it permanently; those folders
+  usually stay in the cloud's recycle bin for a while. "Open in Obsidian" opens the project's
   `project.md` in Obsidian (can be turned off in Settings → Storage).
 - **Todos** — all todos across projects.
 - **Archive** — archived projects.

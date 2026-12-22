@@ -2974,32 +2974,65 @@ async function viewProject(id) {
     );
   }
 
-  /** Archived projects: delete (the folder goes to the system trash). */
+  /**
+   * Archived projects: delete. The folder goes to the system trash, or is
+   * deleted permanently (chosen directly, or offered when the trash refuses
+   * it, as for folders in OneDrive or iCloud Drive on macOS).
+   */
   function deleteButton() {
+    const folder = () => `${st.root}/${p.id}`;
+    const remove = async (permanent) => {
+      await chain;
+      const r = await api("POST", `/api/project/delete?id=${enc(currentId)}${permanent ? "&permanent=true" : ""}`, {});
+      toast(permanent ? `"${p.title}" was deleted` : `"${p.title}" was moved to the trash (${r.trashed_to})`);
+      location.hash = "#/archive";
+    };
+    const permanentNote = h(
+      "p",
+      { class: "muted small" },
+      "Deleting permanently cannot be undone in Medusa. Folders in OneDrive or iCloud Drive usually stay in their recycle bin for a while.",
+    );
     return h(
       "button",
       {
         type: "button",
         class: "button danger",
         onclick: async () => {
-          const folder = `${st.root}/${p.id}`;
-          const ok = await choose({
+          const how = await choose({
             title: `Delete "${p.title}"?`,
             body: [
-              h("p", {}, "The project folder is moved to the trash, with everything in it (project.md, attachments and any other files):"),
-              h("p", {}, h("code", { class: "path-code" }, folder)),
-              h("p", { class: "muted small" }, "You can restore it from the trash."),
+              h("p", {}, "The project folder is deleted with everything in it (project.md, attachments and any other files):"),
+              h("p", {}, h("code", { class: "path-code" }, folder())),
+              h("p", { class: "muted small" }, "Moved to the trash, it can be restored from there."),
+              permanentNote,
             ],
-            choices: [{ label: "Move to trash", value: true, primary: true, danger: true }],
+            choices: [
+              { label: "Delete permanently", value: "permanent", danger: true },
+              { label: "Move to trash", value: "trash", primary: true, danger: true },
+            ],
           });
-          if (!ok) return;
+          if (!how) return;
           try {
-            await chain;
-            const r = await api("POST", `/api/project/delete?id=${enc(currentId)}`, {});
-            toast(`"${p.title}" was moved to the trash (${r.trashed_to})`);
-            location.hash = "#/archive";
+            await remove(how === "permanent");
           } catch (e) {
-            toast(e.message, "error");
+            if (how === "permanent") return toast(e.message, "error");
+            // The trash refused: offer to delete permanently.
+            const again = await choose({
+              title: "Could not move to the trash",
+              body: [
+                h("p", {}, "The system did not move the project folder to the trash:"),
+                h("p", {}, h("code", { class: "path-code" }, e.message)),
+                h("p", {}, "Delete it permanently instead?"),
+                permanentNote,
+              ],
+              choices: [{ label: "Delete permanently", value: true, primary: true, danger: true }],
+            });
+            if (!again) return;
+            try {
+              await remove(true);
+            } catch (err) {
+              toast(err.message, "error");
+            }
           }
         },
       },

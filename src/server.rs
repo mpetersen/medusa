@@ -850,26 +850,55 @@ async fn move_project(
 
 #[derive(Serialize)]
 struct Deleted {
-    /// Where the project folder is now (in the trash).
+    /// Where the project folder is now (in the trash); empty when it was
+    /// deleted permanently.
     trashed_to: String,
 }
 
-/// Deletes an archived project by moving its folder to the system trash.
+#[derive(Deserialize)]
+struct DeleteQuery {
+    id: String,
+    /// Delete the folder instead of moving it to the trash (e.g. when the
+    /// trash refuses folders of a cloud drive).
+    #[serde(default)]
+    permanent: bool,
+}
+
+/// Deletes an archived project: moves its folder to the system trash, or
+/// deletes it permanently.
 async fn delete_project(
     State(state): State<Shared>,
-    Query(q): Query<IdQuery>,
+    Query(q): Query<DeleteQuery>,
 ) -> Result<Json<Deleted>, ApiError> {
     let _guard = state.write_lock.lock().await;
     let store = store(&state).await?;
     let id = q.id.clone();
     let worker = store.clone();
+    let permanent = q.permanent;
     let moved = tokio::task::spawn_blocking(move || {
-        worker.delete_project(&id, crate::trash::move_to_trash)
+        if permanent {
+            worker.delete_project(&id, |dir| {
+                std::fs::remove_dir_all(dir)
+                    .with_context(|| format!("deleting {}", dir.display()))?;
+                Ok(std::path::PathBuf::new())
+            })
+        } else {
+            worker.delete_project(&id, crate::trash::move_to_trash)
+        }
     })
-    .await??;
+    .await?
+    .map_err(|e| {
+        crate::log::warn("store", &format!("deleting {}: {e:#}", q.id));
+        // Shown in the UI, which then offers to delete permanently.
+        StoreError::Conflict(format!("{e:#}"))
+    })?;
     crate::log::info(
         "store",
-        &format!("deleted {}: moved to {}", q.id, moved.display()),
+        &if permanent {
+            format!("deleted {} permanently", q.id)
+        } else {
+            format!("deleted {}: moved to {}", q.id, moved.display())
+        },
     );
     // Its Slack links start fresh if they are added again.
     forget_removed_slack_links(&state, &store).await;
