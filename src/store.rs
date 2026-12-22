@@ -111,6 +111,9 @@ pub struct LinkDto {
     /// Cached Slack thread data (output only; filled in by the server).
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub slack: Option<crate::slack::Thread>,
+    /// An AI summary of the link exists (output only).
+    #[serde(default, skip_deserializing)]
+    pub has_summary: bool,
 }
 
 /// A meeting (from an Outlook invitation), see [`crate::meetings`].
@@ -387,7 +390,12 @@ impl Store {
             Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
         };
         let doc = ProjectDoc::parse(&text)?;
-        Ok(self.to_project(id, doc))
+        let mut project = self.to_project(id, doc);
+        let summarized = crate::summaries::urls(&self.dir_of(id));
+        for link in &mut project.links {
+            link.has_summary = summarized.contains(&link.url);
+        }
+        Ok(project)
     }
 
     fn to_project(&self, id: &str, doc: ProjectDoc) -> Project {
@@ -442,6 +450,7 @@ impl Store {
                     jira: None,
                     wiki: None,
                     slack: None,
+                    has_summary: false,
                 })
                 .collect(),
             todos: doc.todos.into_iter().map(todo_dto).collect(),
@@ -670,6 +679,16 @@ impl Store {
         doc.meetings[index] = meeting;
         write_atomic(&file, doc.render()?.as_bytes())?;
         self.load(id)
+    }
+
+    /// The folder of a project (e.g. for its summaries).
+    pub fn project_dir(&self, id: &str) -> Result<PathBuf> {
+        validate_rel(id, "project id")?;
+        let dir = self.dir_of(id);
+        if !dir.join(PROJECT_FILE).is_file() {
+            return Err(StoreError::NotFound(format!("project {id} not found")).into());
+        }
+        Ok(dir)
     }
 
     /// The path of a file attached to a meeting.

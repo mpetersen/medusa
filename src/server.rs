@@ -53,6 +53,9 @@ pub struct AppState {
     slack_state: RwLock<slack::State>,
     /// Result of the last check for a newer version.
     update: RwLock<update::Info>,
+    /// Summaries being written (project id and link URL), so that a link is
+    /// not summarized twice at the same time.
+    summarizing: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 type Shared = Arc<AppState>;
@@ -66,6 +69,7 @@ pub async fn run(home: MedusaHome) -> Result<()> {
     let state = Arc::new(AppState {
         slack_state: RwLock::new(slack_state),
         update: RwLock::new(update::Info::default()),
+        summarizing: Default::default(),
         jira_cache: RwLock::new(jira_cache),
         wiki_cache: RwLock::new(wiki_cache),
         home,
@@ -140,6 +144,12 @@ pub fn router(state: Shared) -> Router {
         .route("/api/project/archive", post(archive_project))
         .route("/api/project/unarchive", post(unarchive_project))
         .route("/api/project/move", post(move_project))
+        .route(
+            "/api/project/summary",
+            get(get_summary).post(create_summary),
+        )
+        .route("/api/ai/test", post(test_ai))
+        .route("/api/secrets/ai_api_key", axum::routing::put(put_ai_key))
         .route("/api/project/delete", post(delete_project))
         .route(
             "/api/project/meetings",
@@ -301,7 +311,18 @@ struct Status {
     jira: JiraStatus,
     wiki: WikiStatus,
     slack: SlackStatus,
+    ai: AiStatus,
     update: update::Info,
+}
+
+#[derive(Serialize)]
+struct AiStatus {
+    ready: bool,
+    /// e.g. `Ollama · llama3.2`.
+    label: String,
+    problem: Option<String>,
+    /// An API key is stored in `~/.medusa/secrets/ai_api_key`.
+    key_stored: bool,
 }
 
 #[derive(Serialize)]
@@ -383,6 +404,15 @@ async fn status(State(state): State<Shared>) -> Json<Status> {
             }
         },
         update: state.update.read().await.clone(),
+        ai: {
+            let problem = crate::ai::setup_problem(&state.home, &config.ai);
+            AiStatus {
+                ready: problem.is_none(),
+                label: crate::ai::label(&config.ai),
+                problem: problem.filter(|_| !config.ai.backend.is_empty()),
+                key_stored: state.home.secret_file("ai_api_key").is_file(),
+            }
+        },
         slack: {
             let problem = slack::setup_problem(&state.home, &config.slack);
             let stored = slack::stored_tokens(&state.home).len();
@@ -829,6 +859,227 @@ async fn archive_project(
     let _guard = state.write_lock.lock().await;
     let project = store(&state).await?.archive(&q.id)?;
     Ok(annotate(&state, project).await)
+}
+
+// --- AI summaries of links ------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SummaryQuery {
+    id: String,
+    #[serde(default)]
+    url: String,
+}
+
+/// The stored summary of a link (`null` if there is none).
+async fn get_summary(
+    State(state): State<Shared>,
+    Query(q): Query<SummaryQuery>,
+) -> ApiResult<Option<crate::summaries::Summary>> {
+    let dir = store(&state).await?.project_dir(&q.id)?;
+    Ok(Json(crate::summaries::find(&dir, &q.url)))
+}
+
+#[derive(Deserialize)]
+struct SummaryInput {
+    url: String,
+    #[serde(default)]
+    kind: String,
+    /// The link's title as shown (used if the source has none).
+    #[serde(default)]
+    title: String,
+    /// Write a new summary even if there is one.
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Serialize)]
+struct SummaryResult {
+    #[serde(flatten)]
+    summary: crate::summaries::Summary,
+    /// Where it is stored, for display.
+    path: String,
+}
+
+/// Returns the summary of a link, writing it first if there is none (or if
+/// asked to): fetches the link's content and asks the AI.
+async fn create_summary(
+    State(state): State<Shared>,
+    Query(q): Query<IdQuery>,
+    Json(input): Json<SummaryInput>,
+) -> Result<Json<SummaryResult>, ApiError> {
+    let store = store(&state).await?;
+    let project = store.load(&q.id)?;
+    let dir = store.project_dir(&q.id)?;
+    let path = |s: &crate::summaries::Summary| {
+        dir.join(crate::summaries::SUMMARIES_DIR)
+            .join(&s.file)
+            .display()
+            .to_string()
+    };
+    if !input.refresh
+        && let Some(existing) = crate::summaries::find(&dir, &input.url)
+    {
+        return Ok(Json(SummaryResult {
+            path: path(&existing),
+            summary: existing,
+        }));
+    }
+    if project.archived {
+        return Err(StoreError::Invalid("archived projects are read-only".into()).into());
+    }
+    let key = (q.id.clone(), input.url.clone());
+    if !state.summarizing.lock().expect("lock").insert(key.clone()) {
+        return Err(StoreError::Conflict("this link is being summarized already".into()).into());
+    }
+    let result = summarize(&state, &dir, &input).await;
+    state.summarizing.lock().expect("lock").remove(&key);
+    let summary = result.map_err(|e| {
+        crate::log::warn("ai", &format!("summarizing {}: {e:#}", input.url));
+        StoreError::Conflict(format!("{e:#}"))
+    })?;
+    Ok(Json(SummaryResult {
+        path: path(&summary),
+        summary,
+    }))
+}
+
+async fn summarize(
+    state: &AppState,
+    dir: &std::path::Path,
+    input: &SummaryInput,
+) -> Result<crate::summaries::Summary> {
+    let config = state.config.read().await.clone();
+    if let Some(problem) = crate::ai::setup_problem(&state.home, &config.ai) {
+        bail!("{problem}");
+    }
+    let home = state.home.clone();
+    let url = input.url.trim().to_string();
+    let kind = input.kind.clone();
+    let fallback_title = input.title.trim().to_string();
+    let worker_config = config.clone();
+    let (title, text) = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+        let config = worker_config;
+        let (title, content) = match kind.as_str() {
+            "jira" => {
+                let key = jira::issue_key(&url)
+                    .filter(|_| jira::is_configured_host(&config.jira, &url))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("only issues on the configured JIRA can be summarized")
+                    })?;
+                let client = jira::client(&home, &config.jira).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "JIRA is not set up: {}",
+                        jira::setup_problem(&home, &config.jira).unwrap_or_default()
+                    )
+                })?;
+                jira::issue_text(&client, &key)?
+            }
+            "wiki" => {
+                let page = wiki::page_ref(&url)
+                    .filter(|_| wiki::is_configured_host(&config.wiki, &url))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("only pages on the configured wiki can be summarized")
+                    })?;
+                let client = wiki::client(&home, &config.wiki, &config.jira).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the wiki is not set up: {}",
+                        wiki::setup_problem(&home, &config.wiki, &config.jira).unwrap_or_default()
+                    )
+                })?;
+                wiki::page_text(&client, &page)?
+            }
+            "slack" => {
+                let (workspaces, problems) = slack::connect(&home, &config.slack);
+                if workspaces.is_empty() && !problems.is_empty() {
+                    bail!("{}", problems.join("; "));
+                }
+                slack::conversation_text(&workspaces, &url, now_secs())?
+            }
+            other => bail!("{other} links cannot be summarized"),
+        };
+        let title = if fallback_title.is_empty() || kind == "jira" {
+            title
+        } else {
+            fallback_title
+        };
+        let (system, task) = crate::summaries::prompt(&kind, &title, &url, &content);
+        let text = crate::ai::complete(&home, &config.ai, &system, &task)?;
+        Ok((title, text))
+    })
+    .await??;
+    let summary = crate::summaries::Summary {
+        url: input.url.trim().to_string(),
+        title,
+        kind: input.kind.clone(),
+        created: now_local(),
+        model: crate::ai::label(&config.ai),
+        text,
+        ..Default::default()
+    };
+    let _guard = state.write_lock.lock().await;
+    let saved = crate::summaries::save(dir, summary)?;
+    crate::log::info(
+        "ai",
+        &format!("summarized {} with {}", saved.url, saved.model),
+    );
+    Ok(saved)
+}
+
+/// Local time, `YYYY-MM-DD HH:MM`.
+fn now_local() -> String {
+    let dt = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .datetime();
+    format!("{} {:02}:{:02}", dt.date(), dt.hour(), dt.minute())
+}
+
+/// AI settings as entered in the settings form (not saved), and a typed key.
+#[derive(Deserialize)]
+struct AiTestInput {
+    #[serde(flatten)]
+    ai: crate::config::AiConfig,
+    #[serde(default)]
+    api_key: String,
+}
+
+/// Asks the AI from the settings form for a short answer.
+async fn test_ai(
+    State(state): State<Shared>,
+    Json(input): Json<AiTestInput>,
+) -> ApiResult<serde_json::Value> {
+    let home = state.home.clone();
+    let mut ai = input.ai;
+    let typed = input.api_key.trim().to_string();
+    let answer = tokio::task::spawn_blocking(move || {
+        // A typed key (not saved yet) wins; else the configured source.
+        if !typed.is_empty() {
+            ai.api_key_env.clear();
+        }
+        let key = if typed.is_empty() {
+            crate::ai::api_key(&home, &ai)
+        } else {
+            Some(typed)
+        };
+        crate::ai::complete_with_key(
+            key.as_deref(),
+            &ai,
+            "You are a connection test. Answer with one short sentence.",
+            "Say hello and name the model you are.",
+        )
+    })
+    .await?
+    .map_err(|e| StoreError::Invalid(format!("{e:#}")))?;
+    Ok(Json(json!({ "answer": answer })))
+}
+
+/// Stores (or, if empty, removes) the AI API key in `~/.medusa/secrets`.
+async fn put_ai_key(
+    State(state): State<Shared>,
+    Json(input): Json<SecretInput>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.write_lock.lock().await;
+    write_secret(&state.home.secret_file("ai_api_key"), input.value.trim())?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]

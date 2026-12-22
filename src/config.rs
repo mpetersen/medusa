@@ -22,6 +22,40 @@ pub struct Config {
     pub slack: SlackConfig,
     pub meetings: MeetingsConfig,
     pub todos: TodosConfig,
+    pub ai: AiConfig,
+}
+
+/// The AI agent (see [`crate::ai`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// `""` (none), `openai` (OpenAI-compatible: Ollama, MLX, LM Studio,
+    /// OpenAI, GitHub Models), `anthropic` (Claude API) or `command`.
+    pub backend: String,
+    /// API base URL, e.g. `http://localhost:11434/v1` (`openai`); empty for
+    /// `anthropic` means `https://api.anthropic.com`.
+    pub base_url: String,
+    pub model: String,
+    /// Optional environment variable with the API key; otherwise
+    /// `~/.medusa/secrets/ai_api_key`.
+    pub api_key_env: String,
+    /// `command`: run with `sh -c`, the prompt on stdin, e.g. `claude -p`.
+    pub command: String,
+    /// How long an answer may take.
+    pub timeout_seconds: u32,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            backend: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            command: String::new(),
+            timeout_seconds: 300,
+        }
+    }
 }
 
 /// Which todos are shown.
@@ -189,6 +223,7 @@ impl Default for Config {
             slack: SlackConfig::default(),
             meetings: MeetingsConfig::default(),
             todos: TodosConfig::default(),
+            ai: AiConfig::default(),
         }
     }
 }
@@ -276,6 +311,12 @@ impl Config {
         }
         if self.slack.poll_minutes < 15 {
             bail!("the Slack polling interval must be at least 15 minutes");
+        }
+        if !crate::ai::BACKENDS.contains(&self.ai.backend.as_str()) {
+            bail!("unknown AI backend {:?}", self.ai.backend);
+        }
+        if self.ai.timeout_seconds < 10 {
+            bail!("the AI timeout must be at least 10 seconds");
         }
         if self.jira.refresh_minutes < 5 {
             bail!("JIRA refresh interval must be at least 5 minutes");

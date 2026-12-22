@@ -297,6 +297,12 @@ pub fn agent_without_redirects() -> ureq::Agent {
         .into()
 }
 
+/// Like [`agent`], with another timeout for the whole request (e.g. for AI
+/// models, which may take minutes).
+pub fn agent_with_timeout(timeout: Duration) -> ureq::Agent {
+    config().timeout_global(Some(timeout)).build().into()
+}
+
 fn config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     use ureq::tls::{Certificate, RootCerts, TlsConfig};
     let native = rustls_native_certs::load_native_certs();
@@ -319,6 +325,102 @@ fn config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(20)))
         .user_agent(format!("medusa/{}", crate::server::VERSION))
+}
+
+/// Plain text of HTML (e.g. a Confluence page body): block elements become
+/// line breaks, list items `- `, table cells are separated by ` | `; other
+/// tags (including Confluence macros) are dropped, their text kept; entities
+/// are decoded.
+pub fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&decode_entities(&rest[..start]));
+        let after = &rest[start..];
+        if let Some(cdata) = after.strip_prefix("<![CDATA[") {
+            let end = cdata.find("]]>").unwrap_or(cdata.len());
+            out.push_str(&cdata[..end]);
+            rest = cdata.get(end + 3..).unwrap_or("");
+            continue;
+        }
+        let Some(end) = after.find('>') else {
+            rest = "";
+            break;
+        };
+        let tag = after[1..end].trim().to_ascii_lowercase();
+        let closing = tag.starts_with('/');
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == ':')
+            .collect();
+        match name.as_str() {
+            "br" => out.push('\n'),
+            "li" if !closing => out.push_str("\n- "),
+            "td" | "th" if !closing => out.push_str(" | "),
+            "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr" | "ul" | "ol"
+            | "table" | "blockquote" | "pre" => out.push('\n'),
+            _ => {}
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(&decode_entities(rest));
+    // Collapse runs of blank lines and trailing spaces.
+    let mut lines: Vec<String> = Vec::new();
+    for line in out.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() && lines.last().is_none_or(|l| l.trim().is_empty()) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let Some(end) = after.find(';').filter(|e| *e <= 10) else {
+            out.push('&');
+            rest = &after[1..];
+            continue;
+        };
+        let entity = &after[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            "ndash" => Some('–'),
+            "mdash" => Some('—'),
+            "hellip" => Some('…'),
+            e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16)
+                .ok()
+                .and_then(char::from_u32),
+            e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn text(v: &Value, path: &[&str]) -> String {
@@ -378,6 +480,19 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_to_plain_text() {
+        let html = "<h1>Target &amp; scope</h1><p>Move <strong>all</strong> services.<br/>Soon.</p>\
+<ul><li>Team A</li><li>Team B &ndash; blocked</li></ul>\
+<table><tr><th>Who</th><th>What</th></tr><tr><td>Jane</td><td>Plan</td></tr></table>\
+<ac:structured-macro ac:name=\"code\"><ac:plain-text-body><![CDATA[let x = 1 < 2;]]></ac:plain-text-body></ac:structured-macro>\
+<p>&#8364;5 &#x263A; &unknown; a & b</p>";
+        assert_eq!(
+            html_to_text(html),
+            "Target & scope\n\nMove all services.\nSoon.\n\n- Team A\n- Team B – blocked\n\n | Who | What\n\n | Jane | Plan\n\nlet x = 1 < 2;\n€5 ☺ &unknown; a & b"
+        );
+    }
 
     #[test]
     fn error_messages() {

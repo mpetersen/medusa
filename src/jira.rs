@@ -186,6 +186,66 @@ pub fn issue(client: &Client, key: &str, people_fields: &[PeopleField]) -> Resul
     Ok(parse_issue(key, &value, people_fields))
 }
 
+/// The text of an issue for a summary: its fields, description and
+/// comments (JIRA's wiki markup, as is). Returns the title (`KEY summary`)
+/// and the text.
+pub fn issue_text(client: &Client, key: &str) -> Result<(String, String)> {
+    let v = client.get(&format!(
+        "/rest/api/2/issue/{key}?fields=summary,status,issuetype,priority,assignee,reporter,created,updated,duedate,labels,description,comment"
+    ))?;
+    let f = &v["fields"];
+    let name = |u: &Value| {
+        user(u)
+            .map(|u| if u.name.is_empty() { u.email } else { u.name })
+            .unwrap_or_default()
+    };
+    let summary = text(f, &["summary"]);
+    let mut out = format!("{key}: {summary}\n");
+    for (label, value) in [
+        ("Type", text(f, &["issuetype", "name"])),
+        ("Status", text(f, &["status", "name"])),
+        ("Priority", text(f, &["priority", "name"])),
+        ("Assignee", name(&f["assignee"])),
+        ("Reporter", name(&f["reporter"])),
+        ("Created", text(f, &["created"]).chars().take(10).collect()),
+        ("Updated", text(f, &["updated"]).chars().take(10).collect()),
+        ("Due", text(f, &["duedate"])),
+    ] {
+        if !value.is_empty() {
+            out.push_str(&format!("{label}: {value}\n"));
+        }
+    }
+    let labels: Vec<&str> = f["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !labels.is_empty() {
+        out.push_str(&format!("Labels: {}\n", labels.join(", ")));
+    }
+    let description = text(f, &["description"]);
+    if !description.trim().is_empty() {
+        out.push_str(&format!("\nDescription:\n{}\n", description.trim()));
+    }
+    let comments = f["comment"]["comments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !comments.is_empty() {
+        out.push_str("\nComments (oldest first):\n");
+        for c in &comments {
+            out.push_str(&format!(
+                "\n[{}] {}:\n{}\n",
+                text(c, &["created"]).chars().take(10).collect::<String>(),
+                name(&c["author"]),
+                text(c, &["body"]).trim()
+            ));
+        }
+    }
+    Ok((format!("{key} {summary}").trim().to_string(), out))
+}
+
 /// Matches configured names (case-insensitive) or ids against JIRA's field
 /// list (`[{ "id": "customfield_10042", "name": "PdM Lead", … }]`).
 fn resolve_fields(configured: &[&str], list: &[Value]) -> PeopleFields {

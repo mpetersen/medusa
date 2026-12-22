@@ -13,7 +13,8 @@ with any editor.
 > tags, links, people with roles, project dates, archiving, the web UI, settings, and
 > install / start / stop / uninstall with auto-launch; todos for projects and
 > links; JIRA, wiki and Slack data for links (Slack: todos from monitored
-> threads) and people autocomplete; meetings dropped from Outlook. Everything else is
+> threads) and people autocomplete; meetings dropped from Outlook; AI summaries
+> of links. Everything else is
 > planned; see the [Roadmap](#roadmap).
 
 ---
@@ -211,6 +212,8 @@ Auth Migration/
 ├── project.md               # metadata, description, people, todos, links, meetings
 ├── attachments/             # files attached to meetings
 │   └── Slides.pdf
+├── summaries/               # AI summaries of links, one file per link
+│   └── AUTH-123 Migrate services 3f2a9c1e.md
 ├── checkins/
 │   └── 2026-12-15.md        # periodic check-in answers
 └── slack/
@@ -579,22 +582,41 @@ status of attendees) may be added later.
 
 ### AI Agents
 
-Medusa can delegate text work to an AI agent. Supported backends
-(configurable, one active at a time):
+Medusa can delegate text work to an AI agent; one is active at a time
+(Settings → AI, with presets):
 
-- **Claude** (Anthropic API or the local `claude` CLI)
-- **GitHub Copilot** / GitHub Models
-- **Local models** via an OpenAI-compatible endpoint (e.g. Ollama, LM Studio,
-  llama.cpp server)
+- **OpenAI-compatible API** — local models via **Ollama**
+  (`http://localhost:11434/v1`), **MLX** (`mlx_lm.server`,
+  `http://localhost:8080/v1`), LM Studio or llama.cpp; or OpenAI; or
+  **GitHub Models** (`https://models.github.ai/inference`, the models of GitHub Copilot, with a
+  GitHub token).
+- **Claude API** (Anthropic; API key).
+- **A local command** that reads the prompt on stdin and writes the answer to
+  stdout, e.g. **Claude Code** (`claude -p`) or the **GitHub Copilot CLI**
+  (`copilot -p "$(cat)"`). Medusa runs as a service: if the program is not
+  found, use its full path or set `PATH` in `~/.medusa/medusa.env`.
 
-Used for:
+API keys are stored in `~/.medusa/secrets/ai_api_key` (or read from an
+environment variable). "Test" in the settings asks the AI for a short answer.
 
-- Summarizing Slack threads in which you are mentioned.
-- Extracting quick links and action items from threads.
-- Turning check-in answers into concise status summaries (optional).
+**AI summaries of links:** JIRA, wiki and Slack links have a ✨ button. It
+opens a popup with the link's summary; if there is none yet, Medusa fetches
+the content and asks the AI:
 
-If no AI is configured, Medusa falls back to plain text: no summaries, and todos
-contain the raw message text plus the thread's top message.
+- JIRA: the issue's fields, description and comments.
+- Wiki: the page's text.
+- Slack: the whole thread (links to a thread or message), else the
+  conversation's last 14 days.
+
+Summaries are stored in the project's `summaries/` folder, one Markdown file
+per link, named after its title and a short hash of the URL (the URL in the
+front matter identifies the summary). An existing summary is shown, not
+written again; "Refresh" in the popup writes a new one. ✨ is in color when a
+link has a summary. Content is sent to the configured AI — local models keep
+it on your machine.
+
+Planned: summarizing Slack threads in which you are mentioned, extracting
+action items, and check-in summaries.
 
 ---
 
@@ -785,9 +807,12 @@ my_emails = ["me@example.com"]   # not added to a project's people from meetings
 desktop = true
 
 [ai]
-backend = "claude"   # "claude" | "github" | "openai-compatible" | "none"
-model = "claude-sonnet-5-5"
-# endpoint = "http://localhost:11434/v1"   # for local models
+backend = "openai"                       # "" (none) | "openai" | "anthropic" | "command"
+base_url = "http://localhost:11434/v1"   # Ollama; MLX: http://localhost:8080/v1
+model = "llama3.2"
+# api_key_env = "MEDUSA_AI_KEY"          # else ~/.medusa/secrets/ai_api_key
+# command = "claude -p"                  # backend = "command": prompt on stdin
+timeout_seconds = 300
 ```
 
 ---
@@ -848,7 +873,9 @@ folder are **not** touched.
 4. **Slack monitoring** and todo extraction (incl. people autocomplete).
 5. ~~**Calendar:**~~ Done differently: meetings are dropped from Outlook onto
    a project (`.ics` / `.eml`), see [Meetings](#meetings).
-6. **AI agents** for summaries.
+6. **AI agents** for summaries. Done: AI summaries of JIRA, wiki and Slack
+   links (Ollama, MLX, LM Studio, OpenAI, GitHub Models, Claude, local
+   commands); more AI features planned.
 7. **Attention views:** urgent and overdue projects.
 8. ~~**In-app updates.**~~ Done: update notification, Settings → Updates,
    `medusa update`.

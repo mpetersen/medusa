@@ -411,7 +411,7 @@ impl ProjectDoc {
 
 /// Splits `---\n<yaml>\n---\n<body>` into its parts. Returns `(None, text)` if
 /// the file has no front matter.
-fn split_front_matter(text: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_front_matter(text: &str) -> (Option<&str>, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some(rest) = text
         .strip_prefix("---\n")

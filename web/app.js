@@ -1979,6 +1979,108 @@ async function viewProject(id) {
     }
   }
 
+  /** Links whose content Medusa can fetch for an AI summary. */
+  const canSummarize = (l) => isOnJira(l) || isOnWiki(l) || isSlackLink(l);
+
+  /**
+   * The AI summary of a link, in a popup: the stored one, else a new one is
+   * written (the content is fetched and given to the AI). "Refresh" writes
+   * a new one.
+   */
+  async function openSummary(l, li) {
+    const body = h("div", { class: "summary-body" });
+    const meta = h("p", { class: "muted small summary-meta" });
+    const refresh = h("button", { type: "button", class: "button", onclick: () => write(true) }, "↻ Refresh");
+    const close = h("button", { type: "button", class: "button primary", onclick: () => dialog.close() }, "Close");
+    const label = l.title || l.jira?.summary || l.wiki?.title || hostOf(l.url);
+    const dialog = h(
+      "dialog",
+      { class: "dialog summary-dialog" },
+      h(
+        "div",
+        { class: "form" },
+        h("h2", {}, "AI summary"),
+        h("p", { class: "summary-source" }, externalLink(l.url, label)),
+        body,
+        meta,
+        h("div", { class: "actions end" }, readOnly ? null : refresh, close),
+      ),
+    );
+    const hadSummary = !!l.has_summary;
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      // A new summary: mark the link's button. The page may have been
+      // rendered again meanwhile (e.g. JIRA data arrived), so render it
+      // again unless something is being edited.
+      if (l.has_summary && !hadSummary) {
+        if (!openEditors && !inflight && !pending) render();
+        else li?.show();
+      }
+    });
+    dialog.addEventListener("click", (e) => {
+      if (e.target === dialog) dialog.close(); // backdrop
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    close.focus();
+
+    const show = (summary) => {
+      body.replaceChildren(h("div", { class: "summary-text" }, renderMarkdown(summary.text)));
+      meta.replaceChildren(
+        `Written ${summary.created} by ${summary.model || "the AI"}. Stored in `,
+        h("code", { class: "path-code" }, summary.path || `summaries/${summary.file}`),
+        ".",
+      );
+      l.has_summary = true;
+    };
+    const problem = (message, toSettings) =>
+      body.replaceChildren(
+        h(
+          "div",
+          { class: "notice warn" },
+          message,
+          toSettings
+            ? h("div", {}, h("a", { href: "#/settings", onclick: () => dialog.close() }, "Set up the AI in Settings → AI"))
+            : null,
+        ),
+      );
+
+    async function write(again) {
+      if (!st.ai?.ready) return problem(st.ai?.problem ? `The AI is not working yet: ${st.ai.problem}.` : "No AI is set up yet.", true);
+      if (readOnly) return problem("Archived projects are read-only: no new summaries.");
+      refresh.disabled = true;
+      meta.replaceChildren();
+      body.replaceChildren(
+        h(
+          "div",
+          { class: "summary-progress" },
+          h("span", { class: "spinner", "aria-hidden": "true" }),
+          h(
+            "div",
+            {},
+            h("strong", {}, again ? "Writing a new summary…" : "Writing the summary…"),
+            h("div", { class: "muted small" }, `Fetching the ${{ jira: "issue", wiki: "page", slack: "messages" }[l.kind] || "content"} and asking ${st.ai.label}. This can take a minute.`),
+          ),
+        ),
+      );
+      try {
+        show(await api("POST", `/api/project/summary?id=${enc(currentId)}`, { url: l.url, kind: l.kind, title: l.title, refresh: again }));
+      } catch (e) {
+        problem(`No summary: ${e.message}`, false);
+      } finally {
+        refresh.disabled = false;
+      }
+    }
+
+    try {
+      const stored = await api("GET", `/api/project/summary?id=${enc(currentId)}&url=${enc(l.url)}`);
+      if (stored) show(stored);
+      else await write(false);
+    } catch (e) {
+      problem(e.message, false);
+    }
+  }
+
   function linksField() {
     return editableList({
       key: "links",
@@ -2000,7 +2102,21 @@ async function viewProject(id) {
         ),
         todoList(l),
       ],
-      actions: (l, row) =>
+      actions: (l, row) => [
+        canSummarize(l)
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: `icon-button edit ai-summary ${l.has_summary ? "has-summary" : ""}`,
+                title: l.has_summary ? "AI summary" : "AI summary (creates one)",
+                "aria-label": "AI summary",
+                onmousedown: (e) => e.preventDefault(),
+                onclick: () => openSummary(l, row()),
+              },
+              "✨",
+            )
+          : null,
         (l.kind === "jira" && jiraKey(l.url)) || l.kind === "wiki" || isSlackLink(l)
           ? h(
               "button",
@@ -2015,6 +2131,7 @@ async function viewProject(id) {
               "↻",
             )
           : null,
+      ],
       editor: (d) => {
         const url = h("input", { type: "url", value: d.url, placeholder: "https://…" });
         const title = h("input", { type: "text", value: d.title, placeholder: "Optional; JIRA and wiki links: fetched if empty" });
@@ -3367,6 +3484,97 @@ async function viewSettings() {
     );
   }
   const slackMinutes = h("input", { type: "number", min: 15, value: config.slack.poll_minutes });
+
+  // AI
+  const ai = config.ai || {};
+  const aiBackend = h(
+    "select",
+    {},
+    [
+      ["", "None"],
+      ["openai", "OpenAI-compatible API (Ollama, MLX, LM Studio, OpenAI, GitHub Models)"],
+      ["anthropic", "Claude API (Anthropic)"],
+      ["command", "Local command (Claude Code, GitHub Copilot CLI, …)"],
+    ].map(([v, label]) => h("option", { value: v, selected: (ai.backend || "") === v }, label)),
+  );
+  const aiUrl = h("input", { type: "url", value: ai.base_url || "", placeholder: "http://localhost:11434/v1" });
+  const aiModel = h("input", { type: "text", value: ai.model || "", placeholder: "e.g. llama3.2" });
+  const aiKey = h("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: st.ai?.key_stored ? "•••••••• stored — type to replace" : "Not needed for local models",
+  });
+  const aiKeyEnv = h("input", { type: "text", value: ai.api_key_env || "", placeholder: "Optional, e.g. MEDUSA_AI_KEY" });
+  const aiCommand = h("input", { type: "text", value: ai.command || "", placeholder: "claude -p" });
+  const aiTimeout = h("input", { type: "number", min: 10, value: ai.timeout_seconds || 300 });
+  const AI_PRESETS = {
+    ollama: { label: "Ollama (local)", backend: "openai", base_url: "http://localhost:11434/v1", model: "llama3.2" },
+    mlx: { label: "MLX (mlx_lm.server, local)", backend: "openai", base_url: "http://localhost:8080/v1", model: "mlx-community/Llama-3.2-3B-Instruct-4bit" },
+    lmstudio: { label: "LM Studio (local)", backend: "openai", base_url: "http://localhost:1234/v1", model: "" },
+    openai: { label: "OpenAI", backend: "openai", base_url: "https://api.openai.com/v1", model: "" },
+    github: { label: "GitHub Models (Copilot models; GitHub token)", backend: "openai", base_url: "https://models.github.ai/inference", model: "openai/gpt-4.1" },
+    claude: { label: "Claude API", backend: "anthropic", base_url: "", model: "claude-sonnet-5-5" },
+    claudeCode: { label: "Claude Code (claude CLI)", backend: "command", command: "claude -p" },
+    copilotCli: { label: "GitHub Copilot CLI", backend: "command", command: 'copilot -p "$(cat)"' },
+  };
+  const aiPreset = h(
+    "select",
+    {
+      onchange: () => {
+        const preset = AI_PRESETS[aiPreset.value];
+        aiPreset.value = "";
+        if (!preset) return;
+        aiBackend.value = preset.backend;
+        if (preset.backend === "command") aiCommand.value = preset.command;
+        else {
+          aiUrl.value = preset.base_url;
+          aiModel.value = preset.model;
+        }
+        syncAi();
+      },
+    },
+    h("option", { value: "" }, "Fill in for…"),
+    Object.entries(AI_PRESETS).map(([k, p]) => h("option", { value: k }, p.label)),
+  );
+  const aiApiFields = h("div", {});
+  const aiCommandFields = h("div", {});
+  const syncAi = () => {
+    aiApiFields.classList.toggle("hidden", !["openai", "anthropic"].includes(aiBackend.value));
+    aiCommandFields.classList.toggle("hidden", aiBackend.value !== "command");
+    aiUrl.placeholder = aiBackend.value === "anthropic" ? "https://api.anthropic.com (default)" : "http://localhost:11434/v1";
+  };
+  aiBackend.addEventListener("change", syncAi);
+  const aiSettings = () => ({
+    backend: aiBackend.value,
+    base_url: aiUrl.value.trim().replace(/\/+$/, ""),
+    model: aiModel.value.trim(),
+    api_key_env: aiKeyEnv.value.trim(),
+    command: aiCommand.value.trim(),
+    timeout_seconds: Math.max(10, Number(aiTimeout.value) || 300),
+  });
+  async function testAi(e) {
+    const button = e.currentTarget;
+    button.disabled = true;
+    toast("Asking the AI…");
+    try {
+      const r = await api("POST", "/api/ai/test", { ...aiSettings(), api_key: aiKey.value.trim() });
+      toast(`The AI answered: ${r.answer.slice(0, 200)} — save the settings to use it.`);
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+  async function removeAiKey() {
+    if (!(await confirmDialog("Remove the AI API key?", "The AI can no longer be used if it needs the key.", { confirmLabel: "Remove key", danger: true }))) return;
+    try {
+      await api("PUT", "/api/secrets/ai_api_key", { value: "" });
+      toast("AI API key removed");
+      route();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
   const slackReactions = h("input", { type: "text", value: (config.slack.todo_reactions || []).join(", "), placeholder: "eyes" });
   const hideMentions = h("input", { type: "number", min: 0, value: config.slack.hide_mentions_after_days ?? 14 });
   const hideDone = h("input", { type: "number", min: 0, value: config.todos?.hide_done_after_days ?? 14 });
@@ -3401,6 +3609,7 @@ async function viewSettings() {
       todo_reactions: slackReactions.value.split(",").map((r) => r.trim().replace(/^:|:$/g, "")).filter(Boolean),
       hide_mentions_after_days: Math.max(0, Number(hideMentions.value) || 0),
     };
+    next.ai = { ...(next.ai || {}), ...aiSettings() };
     next.wiki = {
       ...next.wiki,
       base_url: wikiUrl.value.trim().replace(/\/+$/, ""),
@@ -3408,6 +3617,10 @@ async function viewSettings() {
       token_env: wikiTokenEnv.value.trim(),
     };
     try {
+      if (aiKey.value.trim() && !aiKeyEnv.value.trim()) {
+        await api("PUT", "/api/secrets/ai_api_key", { value: aiKey.value.trim() });
+        aiKey.value = "";
+      }
       if (wikiToken.value.trim() && !wikiTokenEnv.value.trim()) {
         await api("PUT", "/api/secrets/wiki_token", { value: wikiToken.value.trim() });
         wikiToken.value = "";
@@ -3704,6 +3917,52 @@ async function viewSettings() {
     h(
       "section",
       { class: "panel" },
+      h("h2", { class: "panel-title" }, "AI"),
+      h(
+        "p",
+        { class: "muted small" },
+        "Writes summaries of JIRA issues, wiki pages and Slack conversations (✨ on a link). Their content is sent to this AI; local models (Ollama, MLX, LM Studio) keep it on your machine.",
+      ),
+      st.ai?.problem ? h("p", { class: "notice warn small" }, `The AI is not working yet: ${st.ai.problem}.`) : null,
+      h("label", {}, "Backend", h("div", { class: "field-row ai-backend" }, aiBackend, aiPreset)),
+      (aiApiFields.replaceChildren(
+        h("label", {}, "URL", aiUrl, h("small", {}, "The API's base URL (…/v1 for OpenAI-compatible servers).")),
+        h("label", {}, "Model", aiModel, h("small", {}, "As the server names it, e.g. llama3.2 (Ollama: ollama list).")),
+        h(
+          "label",
+          {},
+          "API key",
+          aiKey,
+          h(
+            "small",
+            {},
+            "Stored in ~/.medusa/secrets/ai_api_key. GitHub Models: a GitHub token with the models scope. ",
+            st.ai?.key_stored ? h("button", { type: "button", class: "link-button danger inline", onclick: removeAiKey }, "Remove key") : null,
+          ),
+        ),
+        h("label", {}, "API key variable", aiKeyEnv, h("small", {}, "Optional: read the key from this environment variable instead (e.g. set in ~/.medusa/medusa.env).")),
+      ),
+      aiApiFields),
+      (aiCommandFields.replaceChildren(
+        h(
+          "label",
+          {},
+          "Command",
+          aiCommand,
+          h(
+            "small",
+            {},
+            "Run with sh; it gets the prompt on stdin and writes the answer to stdout. Medusa runs as a service: if the program is not found, use its full path or set PATH in ~/.medusa/medusa.env.",
+          ),
+        ),
+      ),
+      aiCommandFields),
+      h("label", {}, "Timeout (seconds)", aiTimeout, h("small", {}, "Local models can take a while for long conversations.")),
+      h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testAi }, "Test")),
+    ),
+    h(
+      "section",
+      { class: "panel" },
       h("h2", { class: "panel-title" }, "Server"),
       h("label", {}, "Port", port),
       h(
@@ -3719,6 +3978,7 @@ async function viewSettings() {
   syncTokenSource();
   syncWikiTokenSource();
   syncSlackTokenSource();
+  syncAi();
   loadSlackWorkspaces();
   setView(
     "settings",

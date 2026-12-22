@@ -1,3 +1,4 @@
+mod ai;
 mod atlassian;
 mod config;
 mod ical;
@@ -14,6 +15,7 @@ mod server;
 mod service;
 mod slack;
 mod store;
+mod summaries;
 mod todos;
 mod trash;
 mod update;

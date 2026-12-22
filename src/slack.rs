@@ -1318,6 +1318,109 @@ pub fn fetch(
     Err(error)
 }
 
+/// The messages of a link for a summary: the whole thread (thread and
+/// message links), else the conversation's last 14 days (oldest first).
+/// Returns a title and the text.
+pub fn conversation_text(
+    workspaces: &[Workspace],
+    url: &str,
+    now: u64,
+) -> Result<(String, String)> {
+    let r = link_ref(url)
+        .ok_or_else(|| anyhow!("this is not a link to a Slack conversation or message"))?;
+    if workspaces.is_empty() {
+        bail!("no working Slack token (Settings → Slack)");
+    }
+    let (matching, others): (Vec<&Workspace>, Vec<&Workspace>) =
+        workspaces.iter().partition(|ws| ws.me.matches(&r));
+    let mut first_error = None;
+    for ws in matching.iter().chain(&others) {
+        match conversation_text_with(ws, &r, now) {
+            Ok(found) => return Ok(found),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_error.expect("at least one workspace"))
+}
+
+const SUMMARY_DAYS: u64 = 14;
+
+fn conversation_text_with(ws: &Workspace, r: &LinkRef, now: u64) -> Result<(String, String)> {
+    let client = &ws.client;
+    let name = client
+        .conversation(&r.channel)
+        .ok()
+        .map(|c| text(&c, "name"))
+        .filter(|n| !n.is_empty());
+    let (messages, scope) = match &r.thread_ts {
+        Some(ts) => (client.replies(&r.channel, ts)?, "thread".to_string()),
+        None => {
+            let oldest = now.saturating_sub(SUMMARY_DAYS * 86_400).to_string();
+            let mut messages = client.history(&r.channel, &oldest)?;
+            messages.reverse();
+            (
+                messages,
+                format!("messages of the last {SUMMARY_DAYS} days"),
+            )
+        }
+    };
+    if messages.is_empty() {
+        bail!("no messages to summarize ({scope})");
+    }
+    let place = match &name {
+        Some(n) => format!("#{n}"),
+        None => "a conversation".to_string(),
+    };
+    let mut out = format!("Slack {scope} in {place}\n\n");
+    for m in &messages {
+        let author = match m["user"].as_str() {
+            Some(id) => {
+                let u = client.user(id);
+                if u.name.is_empty() {
+                    id.to_string()
+                } else {
+                    u.name
+                }
+            }
+            None => m["username"]
+                .as_str()
+                .or_else(|| m["bot_profile"]["name"].as_str())
+                .unwrap_or("someone")
+                .to_string(),
+        };
+        let when =
+            jiff::Timestamp::from_second(ts_secs(m["ts"].as_str().unwrap_or_default()) as i64)
+                .map(|t| {
+                    let dt = t.to_zoned_datetime(jiff::tz::TimeZone::system()).datetime();
+                    format!("{} {:02}:{:02}", dt.date(), dt.hour(), dt.minute())
+                })
+                .unwrap_or_default();
+        let body = plain_text(Some(client), m["text"].as_str().unwrap_or_default());
+        let replies = m["reply_count"]
+            .as_u64()
+            .filter(|n| *n > 0 && r.thread_ts.is_none());
+        out.push_str(&format!(
+            "[{when}] {author}: {}{}\n",
+            body.trim(),
+            replies
+                .map(|n| format!(" ({n} replies in a thread)"))
+                .unwrap_or_default()
+        ));
+    }
+    let title = match (&r.thread_ts, messages.first()) {
+        (Some(_), Some(first)) => {
+            let first = plain_text(Some(client), first["text"].as_str().unwrap_or_default());
+            let first: String = first.split_whitespace().collect::<Vec<_>>().join(" ");
+            let first: String = first.chars().take(60).collect();
+            format!("Thread in {place}: {first}")
+        }
+        _ => place,
+    };
+    Ok((title, out))
+}
+
 /// The title for a link without one.
 pub fn title_of(thread: &Thread) -> String {
     let names = |users: &[User]| {

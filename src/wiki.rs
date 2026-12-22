@@ -211,11 +211,42 @@ pub fn myself(client: &Client) -> Result<User> {
 }
 
 pub fn page(client: &Client, page: &PageRef) -> Result<Page> {
-    let value = match page {
-        PageRef::Id(id) => client.get(&format!("/rest/api/content/{id}?expand={EXPAND}"))?,
+    Ok(parse_page(&content(client, page, EXPAND)?))
+}
+
+/// The text of a page for a summary (its body, converted from HTML).
+/// Returns the title and the text.
+pub fn page_text(client: &Client, page: &PageRef) -> Result<(String, String)> {
+    let v = content(client, page, &format!("{EXPAND},body.storage"))?;
+    let title = text(&v, &["title"]);
+    let body = crate::atlassian::html_to_text(&text(&v, &["body", "storage", "value"]));
+    let mut out = format!("{title}\n");
+    let space = text(&v, &["space", "name"]);
+    if !space.is_empty() {
+        out.push_str(&format!("Space: {space}\n"));
+    }
+    let when = text(&v, &["version", "when"]);
+    if !when.is_empty() {
+        out.push_str(&format!(
+            "Last changed: {} by {}\n",
+            when.chars().take(10).collect::<String>(),
+            user(&v["version"]["by"])
+                .map(|u| u.name)
+                .unwrap_or_default()
+        ));
+    }
+    out.push('\n');
+    out.push_str(&body);
+    Ok((title, out))
+}
+
+/// A page (`/rest/api/content`) with the given expansions.
+fn content(client: &Client, page: &PageRef, expand: &str) -> Result<Value> {
+    Ok(match page {
+        PageRef::Id(id) => client.get(&format!("/rest/api/content/{id}?expand={expand}"))?,
         PageRef::SpaceTitle { space, title } => {
             let found = client.get(&format!(
-                "/rest/api/content?spaceKey={}&title={}&expand={EXPAND}",
+                "/rest/api/content?spaceKey={}&title={}&expand={expand}",
                 percent_encode(space),
                 percent_encode(title)
             ))?;
@@ -227,8 +258,7 @@ pub fn page(client: &Client, page: &PageRef) -> Result<Page> {
                     anyhow!("page \"{title}\" not found in space {space}, or no access")
                 })?
         }
-    };
-    Ok(parse_page(&value))
+    })
 }
 
 fn parse_page(v: &Value) -> Page {
