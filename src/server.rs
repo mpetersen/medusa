@@ -35,6 +35,21 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const APP_CSS: &str = include_str!("../web/app.css");
+
+/// Identifies the web UI built into this binary (a hash of its files), sent
+/// with every answer: a page from an earlier build (e.g. still open while
+/// Medusa was updated) notices and asks to be reloaded.
+fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in [INDEX_HTML, APP_JS, APP_CSS].concat().bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    })
+}
 const FAVICON: &str = include_str!("../web/favicon.svg");
 
 pub struct AppState {
@@ -230,6 +245,9 @@ async fn guard(State(state): State<Shared>, req: Request, next: Next) -> Respons
     }
     let mut response = next.run(req).await;
     let h = response.headers_mut();
+    if let Ok(build) = HeaderValue::from_str(build_id()) {
+        h.insert("x-medusa-build", build);
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

@@ -41,6 +41,27 @@ function h(tag, attrs, ...children) {
   return el;
 }
 
+// The build of the web UI this page was loaded with (see the server's
+// `x-medusa-build`): another build answering means Medusa was updated or
+// restarted with a new version while the page was open.
+let pageBuild = null;
+let reloadAsked = false;
+function checkBuild(res) {
+  const build = res.headers.get("x-medusa-build");
+  if (!build) return;
+  if (pageBuild === null) pageBuild = build;
+  else if (build !== pageBuild && !reloadAsked) {
+    reloadAsked = true;
+    const bar = h(
+      "div",
+      { class: "reload-bar", role: "alert" },
+      "Medusa was updated. Reload the page to use the new version. ",
+      h("button", { type: "button", class: "button primary", onclick: () => location.reload() }, "Reload"),
+    );
+    document.body.append(bar);
+  }
+}
+
 async function api(method, path, body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
@@ -48,6 +69,7 @@ async function api(method, path, body) {
     opts.body = JSON.stringify(body);
   }
   const res = await fetch(path, opts);
+  checkBuild(res);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
   return data;
@@ -221,6 +243,7 @@ function externalLink(url, text, cls) {
  * Obsidian and in texts from Outlook).
  */
 function renderMarkdown(text, { breaks = false } = {}) {
+  text = String(text ?? "");
   const root = h("div", { class: "markdown" });
   let list = null;
   let para = [];
