@@ -595,8 +595,11 @@ a.item-sub:hover { color: var(--accent-text); }
 .meeting-description summary:hover { color: var(--accent-text); }
 .meeting-description .link-description { margin-top: 0.35rem; }
 .drop-hint { margin: 0.5rem 0 0 0.1rem; }
-.meetings-panel { transition: background 0.15s, outline-color 0.15s; outline: 2px dashed transparent; outline-offset: -2px; }
-.dragging-files .meetings-panel { outline-color: var(--accent); background: var(--accent-soft); }
+.meetings-panel, .links-panel { transition: background 0.15s, outline-color 0.15s; outline: 2px dashed transparent; outline-offset: -2px; }
+.dragging-files .meetings-panel,
+.dragging-links .links-panel,
+.dragging-text .meetings-panel,
+.dragging-text .links-panel { outline-color: var(--accent); background: var(--accent-soft); }
 
 .link-info { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; margin-top: 0.3rem; font-size: var(--fs-small); color: var(--muted); }
 .jira-status { font-weight: 600; padding: 0.05rem 0.5rem; border-radius: 999px; white-space: nowrap; }

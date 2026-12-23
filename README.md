@@ -13,7 +13,7 @@ with any editor.
 > tags, links, people with roles, project dates, archiving, the web UI, settings, and
 > install / start / stop / uninstall with auto-launch; todos for projects and
 > links; JIRA, wiki and Slack data for links (Slack: todos from monitored
-> threads) and people autocomplete; todos from JIRA status changes; meetings dropped from Outlook; AI summaries
+> threads) and people autocomplete; todos from JIRA status changes; meetings dropped from Outlook; links dropped from browsers and editors; AI summaries
 > of links. Everything else is
 > planned; see the [Roadmap](#roadmap).
 
@@ -409,6 +409,15 @@ In the web UI, links are grouped by kind. Todos are shown below their link;
 clicking a todo turns it into a small form (text, due date), the checkbox
 marks it done. Project cards show the open todos as coloured dots with numbers:
 red for overdue, orange for due within a week, grey for the others.
+
+**Adding links by drag and drop:** drag a page from the address bar of
+another browser window (or a link on a page), or plain text from an editor,
+onto a project. Text may hold any number of URLs, Markdown links
+(`[Title](https://…)`) and lines that are just a JIRA issue key. The page
+title that comes along is used as the link's title, except for JIRA, wiki
+and Slack links when these are set up (their titles are fetched). Dropped on
+a meeting, the links are attached to the meeting instead. Links that are
+there already are skipped; text dropped on a text field goes into the field.
 
 Links in the front matter (written by earlier versions) are still read and
 moved into the `## Links` section on the next save.
@@ -807,7 +816,8 @@ Main views:
   click it, change it, and it is saved when you press Enter or click
   elsewhere (Esc cancels). Links (within their kind), people and todos are
   reordered by drag and drop (grip on the left; ↑/↓ on a focused grip;
-  a dashed box shows where the row will go);
+  a dashed box shows where the row will go); links are added by dropping
+  them from another browser window or a text editor;
   dates are always chronological, projects and groups alphabetical.
   Archived projects are read-only; they can be deleted ("Delete…"), which
   moves the project folder with everything in it to the system trash

@@ -756,29 +756,112 @@ function parseOutlookText(text) {
   };
 }
 
-// Drags from outside the page (files, Outlook, other apps): the project page
-// takes them (meetings); elsewhere they are ignored instead of being opened by
-// the browser. Drags inside the page (reordering rows) start a dragstart here.
+/** The kind the server gives a link without one (mirrors `detect_link_kind`). */
+function guessLinkKind(url) {
+  const lower = url.toLowerCase();
+  const host = (lower.split("://")[1] ?? lower).split(/[/?#]/)[0];
+  if (host.endsWith("slack.com")) return "slack";
+  if (host.includes("jira") || (host.endsWith("atlassian.net") && lower.includes("/browse/"))) return "jira";
+  if (host.includes("wiki") || host.includes("confluence") || lower.includes("/wiki/")) return "wiki";
+  return "other";
+}
+
+/**
+ * The links in data dragged from another browser window (its address bar or
+ * links on a page) or from a text editor: [{ url, title }] in order, without
+ * duplicates. Plain text may hold URLs, Markdown links `[Title](https://…)`
+ * and, with a JIRA URL set, lines that are just an issue key (`AUTH-123`).
+ */
+function droppedLinks(data, jiraBase) {
+  const get = (type) => data.find((d) => d.type === type)?.value || "";
+  const lines = (text) =>
+    text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+  // Bare URLs in text end before trailing punctuation (and an unbalanced ")").
+  const count = (s, c) => s.split(c).length - 1;
+  const trim = (url) => {
+    let u = url;
+    for (;;) {
+      const next = u.replace(/[.,;:!?'"\]>]+$/, "");
+      if (next.endsWith(")") && count(next, ")") > count(next, "(")) u = next.slice(0, -1);
+      else if (next === u) return u;
+      else u = next;
+    }
+  };
+  const sources = [
+    // Firefox: URL and title on alternating lines.
+    () => {
+      const l = get("text/x-moz-url").split(/\r?\n/);
+      const out = [];
+      for (let i = 0; i < l.length; i += 2) if (l[i].trim()) out.push({ url: l[i].trim(), title: (l[i + 1] || "").trim() });
+      return out;
+    },
+    () => lines(get("text/uri-list"))
+      .filter((l) => !l.startsWith("#"))
+      .map((url) => ({ url, title: "" })),
+    () => {
+      const html = get("text/html");
+      if (!html) return [];
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      return [...doc.querySelectorAll("a[href]")].map((a) => ({ url: a.getAttribute("href").trim(), title: a.textContent.replace(/\s+/g, " ").trim() }));
+    },
+    () =>
+      lines(get("text/plain")).flatMap((line) => {
+        const key = jiraKeyUrl(line, jiraBase);
+        if (key) return [{ url: key, title: "" }];
+        const out = [];
+        const rest = line.replace(/\[([^\]]*)\]\(((?:https?|obsidian):\/\/[^\s)]+(?:\([^\s)]*\)[^\s)]*)*)\)/gi, (_, title, url) => {
+          out.push({ url, title: title.trim(), at: line.indexOf(_) });
+          return " ".repeat(_.length);
+        });
+        for (const m of rest.matchAll(/(?:https?|obsidian):\/\/[^\s<>"]+/gi)) out.push({ url: trim(m[0]), title: "", at: m.index });
+        return out.sort((a, b) => a.at - b.at).map(({ url, title }) => ({ url, title }));
+      }),
+  ].map((source) => source().filter((l) => isSafeUrl(l.url)));
+  // The first source with links decides which; any source may know a title.
+  const titles = new Map();
+  for (const l of sources.flat()) if (l.title && l.title !== l.url && !titles.has(l.url)) titles.set(l.url, l.title);
+  const seen = new Set();
+  return (sources.find((s) => s.length) || [])
+    .filter((l) => !seen.has(l.url) && seen.add(l.url))
+    .map((l) => ({ url: l.url, title: titles.get(l.url) || "" }));
+}
+
+// Drags from outside the page (files, Outlook, links, other apps): the project
+// page takes them (meetings, links); elsewhere they are ignored instead of
+// being opened by the browser. Text dropped on a text field goes into it.
+// Drags inside the page (reordering rows) start a dragstart here.
 let internalDrag = false;
 // Capture phase: the lists stop the propagation of their dragstart.
 window.addEventListener("dragstart", () => (internalDrag = true), true);
 window.addEventListener("dragend", () => (internalDrag = false), true);
 const isExternal = (e) => !internalDrag && !!e.dataTransfer;
 const hasFiles = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+const hasUrl = (e) => !!e.dataTransfer && [...e.dataTransfer.types].some((t) => t === "text/uri-list" || t === "text/x-moz-url");
+const TEXT_FIELD =
+  "textarea, [contenteditable=''], [contenteditable=true], input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=file], [type=date], [type=time], [type=color], [type=range])";
+const onTextField = (e) => !hasFiles(e) && e.target instanceof Element && !!e.target.closest(TEXT_FIELD);
+const DRAG_CLASSES = ["dragging-files", "dragging-links", "dragging-text"];
 window.addEventListener("dragover", (e) => {
   // Handled by the page (e.g. reordering rows): leave its drop effect alone.
-  if (e.defaultPrevented || !isExternal(e) || (!state.fileDrop && !hasFiles(e))) return;
+  if (e.defaultPrevented || !isExternal(e) || (!state.fileDrop && !hasFiles(e) && !hasUrl(e)) || onTextField(e)) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = state.fileDrop ? "copy" : "none";
   if (!state.fileDrop) return;
-  document.body.classList.add("dragging-files");
+  // Highlights where it goes: files to the meetings, links to the links, text
+  // (an Outlook event or links from an editor) to either.
+  const kind = hasFiles(e) ? "dragging-files" : hasUrl(e) ? "dragging-links" : "dragging-text";
+  document.body.classList.remove(...DRAG_CLASSES.filter((c) => c !== kind));
+  document.body.classList.add(kind);
   clearTimeout(state.fileDragTimer);
-  state.fileDragTimer = setTimeout(() => document.body.classList.remove("dragging-files"), 200);
+  state.fileDragTimer = setTimeout(() => document.body.classList.remove(...DRAG_CLASSES), 200);
 });
 window.addEventListener("drop", (e) => {
-  if (e.defaultPrevented || !isExternal(e) || (!state.fileDrop && !hasFiles(e))) return;
+  if (e.defaultPrevented || !isExternal(e) || (!state.fileDrop && !hasFiles(e) && !hasUrl(e)) || onTextField(e)) return;
   e.preventDefault();
-  document.body.classList.remove("dragging-files");
+  document.body.classList.remove(...DRAG_CLASSES);
   if (!state.fileDrop) return;
   const files = [...e.dataTransfer.files];
   // Everything else that was dropped, by type (read now: the data is only
@@ -793,15 +876,15 @@ window.addEventListener("drop", (e) => {
 });
 
 /**
- * Something was dropped that is no file and no calendar data (e.g. an event
- * dragged out of Outlook on the web). Shows what was received, so the source
- * can be supported.
+ * Something was dropped that is no file, no calendar data and no link (e.g.
+ * an event dragged out of Outlook on the web). Shows what was received, so
+ * the source can be supported.
  */
 function unusableDrop(data) {
   console.info("Medusa: dropped data", data);
   const shown = data.map((d) => `${d.type}:\n${d.value.length > 600 ? `${d.value.slice(0, 600)}…` : d.value}`).join("\n\n") || "(nothing)";
   choose({
-    title: "No meeting in what was dropped",
+    title: "No meeting or link in what was dropped",
     body: [
       h(
         "p",
@@ -812,6 +895,7 @@ function unusableDrop(data) {
         h("code", {}, ".eml"),
         ") only when you drop on the desktop or a folder; browsers never receive it. Drag the email or meeting to the desktop first, then drag that file onto Medusa.",
       ),
+      h("p", {}, "Links can be dropped from the address bar of another browser window, or as text with URLs from an editor."),
       h("details", { class: "small" }, h("summary", {}, "What was received"), h("pre", { class: "drop-data" }, shown)),
     ],
     choices: [],
@@ -3015,6 +3099,54 @@ async function viewProject(id) {
     );
   }
 
+  /**
+   * Links dragged from another browser window or an editor: added to the
+   * meeting they were dropped on (as attachments), else to the project's
+   * links. Links that are there already are skipped.
+   */
+  function addDroppedLinks(links, target) {
+    const row = target instanceof Element ? target.closest(".meetings > li.item") : null;
+    const meeting = row?.sortItem;
+    const have = new Set((meeting ? meeting.attachments || [] : p.links).map((x) => x.url));
+    const added = links.filter((l) => !have.has(l.url));
+    const where = meeting ? `"${meeting.title}"` : "the project";
+    if (!added.length) {
+      return toast(links.length === 1 ? `The link is already in ${where}` : `The links are already in ${where}`);
+    }
+    if (meeting) {
+      // Changed in place: the meeting's row (maybe being edited) keeps it.
+      meeting.attachments = [...(meeting.attachments || []), ...added.map((l) => ({ name: l.title || l.url, url: l.url }))];
+    } else {
+      // Titles of JIRA issues, wiki pages and Slack threads are fetched (empty
+      // ones are filled in); other links keep the dropped page title.
+      const fetched = (url) => {
+        const kind = sameHost(url, st.jira?.base_url) ? "jira" : sameHost(url, st.wiki?.base_url) ? "wiki" : guessLinkKind(url);
+        return !!st[kind]?.ready;
+      };
+      p.links = [
+        ...p.links,
+        ...added.map((l) => ({
+          title: fetched(l.url) ? "" : l.title,
+          url: l.url,
+          kind: "",
+          authors: [],
+          monitor: /(^|\.)slack\.com$/i.test(hostOf(l.url)),
+          description: "",
+          todos: [],
+        })),
+      ];
+    }
+    save();
+    if (!openEditors) render();
+    else row?.show?.();
+    const name = (l) => `"${l.title || hostOf(l.url)}"`;
+    const skipped = links.length - added.length;
+    toast(
+      `Added ${added.length === 1 ? `link ${name(added[0])}` : `${added.length} links`} to ${where}` +
+        (skipped ? ` (${skipped} ${skipped === 1 ? "was" : "were"} there already)` : ""),
+    );
+  }
+
   /** Attaches files to a saved meeting. */
   async function attachFiles(m, files) {
     if (readOnly || !files.length) return;
@@ -3076,7 +3208,9 @@ async function viewProject(id) {
     if (!files.length) {
       const text = data.find((d) => d.type === "text/plain")?.value || "";
       const entry = parseOutlookText(text);
-      return entry ? addMeetingFromText(entry) : unusableDrop(data);
+      if (entry) return addMeetingFromText(entry);
+      const links = droppedLinks(data, st.jira?.base_url);
+      return links.length ? addDroppedLinks(links, target) : unusableDrop(data);
     }
     const isInvite = (f) => /\.(ics|eml|vcs)$/i.test(f.name);
     const others = files.filter((f) => !isInvite(f));
@@ -3383,7 +3517,7 @@ async function viewProject(id) {
             { class: "column" },
             panel("Description", descriptionField()),
             panel("Todos", projectTodosField()),
-            panel("Links", ...linksField()),
+            h("section", { class: "panel reveal-scope links-panel" }, h("h2", { class: "panel-title" }, "Links"), ...linksField()),
             meetingsPanel(),
           ),
           h("div", { class: "column" }, panel("Dates", ...datesField()), panel("People", ...peopleField())),
