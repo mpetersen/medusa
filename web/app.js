@@ -106,6 +106,17 @@ function jiraKey(url) {
   return m ? m[1].toUpperCase() : "";
 }
 
+/**
+ * The issue URL on the configured JIRA for input that is just an issue key,
+ * e.g. `AUTH-123` → `https://acme.atlassian.net/browse/AUTH-123`; "" for
+ * anything else or without a JIRA URL (mirrors `jira::key_url`).
+ */
+function jiraKeyUrl(input, baseUrl) {
+  const key = input.trim();
+  const base = (baseUrl || "").trim().replace(/\/+$/, "");
+  return base && /^[A-Za-z][A-Za-z0-9_]*-\d+$/.test(key) ? `${base}/browse/${key.toUpperCase()}` : "";
+}
+
 /** A clickable email address (opens the mail program). */
 function mailLink(email, text = email, cls) {
   return h("a", { href: `mailto:${email}`, class: cls, title: `Write to ${email}` }, text);
@@ -2281,7 +2292,13 @@ async function viewProject(id) {
           : null,
       ],
       editor: (d) => {
-        const url = h("input", { type: "url", value: d.url, placeholder: "https://…" });
+        const url = h("input", {
+          type: "text",
+          inputmode: "url",
+          value: d.url,
+          placeholder: st.jira?.base_url ? "https://… or a JIRA issue key, e.g. AUTH-123" : "https://…",
+        });
+        const urlValue = () => jiraKeyUrl(url.value, st.jira?.base_url) || url.value.trim();
         const title = h("input", { type: "text", value: d.title, placeholder: "Optional; JIRA and wiki links: fetched if empty" });
         const authors = h("input", {
           type: "text",
@@ -2301,7 +2318,7 @@ async function viewProject(id) {
           monitor,
           h("span", {}, " Monitor: @-mentions of you and your todo reactions in this conversation or thread become todos"),
         );
-        const isSlack = () => kind.value === "slack" || (!kind.value && /(^|\.)slack\.com$/i.test(hostOf(url.value.trim())));
+        const isSlack = () => kind.value === "slack" || (!kind.value && /(^|\.)slack\.com$/i.test(hostOf(urlValue())));
         const syncMonitor = () => monitorField.classList.toggle("hidden", !isSlack());
         url.addEventListener("input", syncMonitor);
         kind.addEventListener("change", syncMonitor);
@@ -2318,9 +2335,9 @@ async function viewProject(id) {
           ],
           read: () => {
             const names = [...new Set(authors.value.split(",").map((a) => a.trim()).filter(Boolean))];
-            const sameUrl = url.value.trim() === d.url;
+            const sameUrl = urlValue() === d.url;
             return {
-              url: url.value.trim(),
+              url: urlValue(),
               title: title.value.trim(),
               kind: kind.value,
               // Keep the array if unchanged, so the editor does not see a change.

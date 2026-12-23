@@ -593,10 +593,15 @@ fn configured_kind(config: &Config, url: &str) -> Option<&'static str> {
 }
 
 /// Fills empty link titles and authors in input from the UI before it is
-/// saved, and sets the kind of auto-detected links on the configured servers.
+/// saved, turns bare JIRA issue keys (`AUTH-123`) into links to the
+/// configured JIRA, and sets the kind of auto-detected links on the
+/// configured servers.
 async fn fill_input(state: &AppState, input: &mut ProjectInput) {
     let config = state.config.read().await.clone();
     for link in &mut input.links {
+        if let Some(url) = jira::key_url(&config.jira, &link.url) {
+            link.url = url;
+        }
         if matches!(link.kind.trim(), "" | "auto")
             && let Some(kind) = configured_kind(&config, &link.url)
         {

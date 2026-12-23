@@ -388,6 +388,9 @@ Links are stored in the `## Links` section of `project.md` (see the example
 above):
 
 - One list item per link: `[Title](url)`, or `<url>` without a title.
+- Instead of a URL, a JIRA issue key can be entered (`{Project}-{Number}`,
+  e.g. `AUTH-123`): it becomes a link to the issue on the configured JIRA
+  (`…/browse/AUTH-123`).
 - Sub-items `kind:`, `authors:` (comma-separated names), `description:` (text
   indented below it) and `todos:` (tasks indented below it). Other sub-items,
   e.g. `monitor: true`, are kept.

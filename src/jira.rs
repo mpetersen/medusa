@@ -135,6 +135,20 @@ fn leading_key(s: &str) -> Option<String> {
     valid.then(|| format!("{}-{number}", project.to_ascii_uppercase()))
 }
 
+/// The issue URL on the configured JIRA server for input that is just an
+/// issue key, e.g. `AUTH-123` → `https://acme.atlassian.net/browse/AUTH-123`;
+/// `None` for anything else or if no JIRA URL is configured (mirrors
+/// `jiraKeyUrl` in the web UI).
+pub fn key_url(config: &JiraConfig, input: &str) -> Option<String> {
+    let input = input.trim();
+    let base = config.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let key = leading_key(input).filter(|key| key.len() == input.len())?;
+    Some(format!("{base}/browse/{key}"))
+}
+
 /// Whether `url` points to the configured JIRA server.
 pub fn is_configured_host(config: &JiraConfig, url: &str) -> bool {
     atlassian::same_host(&config.base_url, url)
@@ -893,6 +907,34 @@ mod tests {
             &JiraConfig::default(),
             "https://acme.atlassian.net/browse/A-1"
         ));
+    }
+
+    #[test]
+    fn key_urls() {
+        let config = JiraConfig {
+            base_url: "https://acme.atlassian.net/".into(),
+            ..Default::default()
+        };
+        let url = |input: &str| key_url(&config, input);
+        assert_eq!(
+            url(" AUTH-123 ").as_deref(),
+            Some("https://acme.atlassian.net/browse/AUTH-123")
+        );
+        assert_eq!(
+            url("ab_2-7").as_deref(),
+            Some("https://acme.atlassian.net/browse/AB_2-7")
+        );
+        for input in [
+            "AUTH",
+            "AUTH-",
+            "1A-2",
+            "AUTH-12x",
+            "AUTH-1 x",
+            "https://a.example/AUTH-1",
+        ] {
+            assert_eq!(url(input), None, "{input}");
+        }
+        assert_eq!(key_url(&JiraConfig::default(), "AUTH-1"), None);
     }
 
     #[test]
