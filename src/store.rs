@@ -67,13 +67,17 @@ pub struct Project {
     pub loaded_at: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DateDto {
     #[serde(default)]
     pub label: String,
     /// `YYYY-MM-DD`.
     #[serde(default)]
     pub date: String,
+    /// Taken from this JIRA issue (the `jira` column, see
+    /// [`crate::dates::JIRA_COLUMN`]); the date is kept up to date.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jira: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -463,6 +467,7 @@ impl Store {
                 .dates
                 .into_iter()
                 .map(|d| DateDto {
+                    jira: d.jira().to_string(),
                     label: d.label,
                     date: d.date,
                 })
@@ -796,6 +801,27 @@ impl Store {
                 changed |= fill(&mut link.title, &mut link.authors, &meta);
             }
         }
+        if changed {
+            write_atomic(&file, doc.render()?.as_bytes())?;
+        }
+        Ok(changed)
+    }
+
+    /// Updates the dates taken from JIRA issues (see [`crate::dates::sync_jira`])
+    /// and writes the project if anything changed.
+    pub fn sync_jira_dates(
+        &self,
+        id: &str,
+        wanted: &[crate::jira::ProjectDate],
+        forget: &dyn Fn(&str) -> bool,
+    ) -> Result<bool> {
+        validate_rel(id, "project id")?;
+        let file = self.dir_of(id).join(PROJECT_FILE);
+        let mut doc = ProjectDoc::parse(
+            &std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?,
+        )?;
+        let changed = crate::dates::sync_jira(&mut doc.dates, wanted, forget);
         if changed {
             write_atomic(&file, doc.render()?.as_bytes())?;
         }
@@ -1268,15 +1294,21 @@ fn apply_input(doc: &mut ProjectDoc, input: &ProjectInput) {
     doc.dates = input
         .dates
         .iter()
-        .map(|d| crate::dates::DateEntry {
-            label: d.label.clone(),
-            date: d.date.clone(),
-            // Keep other columns (matched by label).
-            extra: old_dates
+        .map(|d| {
+            // Keep other columns (matched by JIRA issue, else by label).
+            let previous = old_dates
                 .iter()
-                .find(|o| o.label == d.label)
-                .map(|o| o.extra.clone())
-                .unwrap_or_default(),
+                .find(|o| !d.jira.is_empty() && o.jira() == d.jira)
+                .or_else(|| old_dates.iter().find(|o| o.label == d.label));
+            let mut entry = crate::dates::DateEntry {
+                label: d.label.clone(),
+                date: d.date.clone(),
+                extra: previous.map(|o| o.extra.clone()).unwrap_or_default(),
+            };
+            if !d.jira.is_empty() {
+                entry.set_jira(&d.jira);
+            }
+            entry
         })
         .collect();
     doc.description = input.description.clone();
@@ -1809,6 +1841,7 @@ mod tests {
             bad.dates = vec![DateDto {
                 label: label.into(),
                 date: date.into(),
+                ..Default::default()
             }];
             assert!(s.create(bad).is_err(), "{label} {date}");
         }
@@ -2024,6 +2057,48 @@ mod tests {
     }
 
     #[test]
+    fn jira_dates() {
+        use crate::jira::ProjectDate;
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let mut new = input("X", "");
+        new.dates = vec![DateDto {
+            label: "testing".into(),
+            date: "2027-01-15".into(),
+            jira: String::new(),
+        }];
+        s.create(new).unwrap();
+        let wanted = vec![ProjectDate {
+            source: "REL-1".into(),
+            label: "Release 1".into(),
+            date: "2027-03-01".into(),
+        }];
+        assert!(s.sync_jira_dates("X", &wanted, &|_| false).unwrap());
+        assert!(!s.sync_jira_dates("X", &wanted, &|_| false).unwrap());
+        let text = std::fs::read_to_string(dir.path().join("X/project.md")).unwrap();
+        assert!(
+            text.contains("| What | Date | jira |\n| --- | --- | --- |\n| testing | 2027-01-15 | |\n| Release 1 | 2027-03-01 | REL-1 |\n"),
+            "{text}"
+        );
+        // Renaming the date in the UI keeps its JIRA issue.
+        let p = s.load("X").unwrap();
+        assert_eq!(p.dates[1].jira, "REL-1");
+        let mut edit = input("X", "");
+        edit.dates = p.dates.clone();
+        edit.dates[1].label = "production".into();
+        let p = s.update("X", edit).unwrap();
+        assert_eq!(
+            (p.dates[1].label.as_str(), p.dates[1].jira.as_str()),
+            ("production", "REL-1")
+        );
+        assert!(
+            s.sync_jira_dates("X", &[], &|source| source == "REL-1")
+                .unwrap()
+        );
+        assert_eq!(s.load("X").unwrap().dates.len(), 1);
+    }
+
+    #[test]
     fn slack_todo_dates() {
         assert_eq!(
             slack_date("1700000000.000100").as_deref(),
@@ -2073,14 +2148,17 @@ mod tests {
             DateDto {
                 label: "production".into(),
                 date: "2027-03-01".into(),
+                ..Default::default()
             },
             DateDto {
                 label: " ".into(),
                 date: "".into(),
+                ..Default::default()
             },
             DateDto {
                 label: "testing".into(),
                 date: "2027-01-15".into(),
+                ..Default::default()
             },
         ];
         let p = s.create(new).unwrap();

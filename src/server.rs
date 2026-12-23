@@ -705,7 +705,9 @@ async fn create_project(
 ) -> ApiResult<Project> {
     fill_input(&state, &mut input).await;
     let _guard = state.write_lock.lock().await;
-    let project = store(&state).await?.create(input)?;
+    let store = store(&state).await?;
+    let project = store.create(input)?;
+    let project = sync_jira_dates(&state, &store, project).await;
     remember_people(&state.home, &project);
     Ok(annotate(&state, project).await)
 }
@@ -721,11 +723,95 @@ async fn update_project(
     keep_new_slack_todos(&state, &store, &q.id, &mut input).await?;
     let removed_slack = input_removes_slack_links(&store, &q.id, &input);
     let project = store.update(&q.id, input)?;
+    let project = sync_jira_dates(&state, &store, project).await;
     if removed_slack {
         forget_removed_slack_links(&state, &store).await;
     }
     remember_people(&state.home, &project);
     Ok(annotate(&state, project).await)
+}
+
+/// The dates a project should have from its JIRA links (see
+/// `JiraConfig::date_fields`), and the keys of the linked issues. Issues
+/// not fetched yet, or whose last refresh failed, are left out (their dates
+/// stay as they are).
+fn jira_dates_of(
+    config: &Config,
+    cache: &jira::Cache,
+    project: &Project,
+) -> (Vec<jira::ProjectDate>, Vec<String>) {
+    let mut wanted: Vec<jira::ProjectDate> = Vec::new();
+    let mut linked: Vec<String> = Vec::new();
+    for link in &project.links {
+        if link.kind != "jira" || !jira::is_configured_host(&config.jira, &link.url) {
+            continue;
+        }
+        let Some(key) = jira::issue_key(&link.url) else {
+            continue;
+        };
+        if linked.contains(&key) {
+            continue;
+        }
+        if let Some(issue) = cache.issues.get(&key).filter(|i| i.error.is_empty()) {
+            wanted.extend(jira::project_dates(&config.jira.date_fields, issue));
+        }
+        linked.push(key);
+    }
+    (wanted, linked)
+}
+
+/// Updates the dates a project takes from its JIRA issues (writes the file
+/// if anything changed) and returns the project as it is now. Callers hold
+/// the write lock. Errors are logged.
+async fn sync_jira_dates(state: &AppState, store: &Store, project: Project) -> Project {
+    let config = state.config.read().await.clone();
+    if project.archived
+        || config.jira.date_fields.is_empty()
+        || config.jira.base_url.trim().is_empty()
+    {
+        return project;
+    }
+    let (wanted, linked) = {
+        let cache = state.jira_cache.read().await;
+        jira_dates_of(&config, &cache, &project)
+    };
+    // The issue key is the first word of the source (`REL-12 Release Date`).
+    let forget = |source: &str| {
+        let key = source.split_whitespace().next().unwrap_or("");
+        !linked.iter().any(|k| k.eq_ignore_ascii_case(key))
+    };
+    // Checked on the loaded dates first, so unchanged projects are not read again.
+    let mut dates: Vec<crate::dates::DateEntry> = project
+        .dates
+        .iter()
+        .map(|d| {
+            let mut entry = crate::dates::DateEntry {
+                label: d.label.clone(),
+                date: d.date.clone(),
+                extra: Vec::new(),
+            };
+            if !d.jira.is_empty() {
+                entry.set_jira(&d.jira);
+            }
+            entry
+        })
+        .collect();
+    if !crate::dates::sync_jira(&mut dates, &wanted, &forget) {
+        return project;
+    }
+    let result = store
+        .sync_jira_dates(&project.id, &wanted, &forget)
+        .and_then(|_| store.load(&project.id));
+    match result {
+        Ok(updated) => updated,
+        Err(e) => {
+            crate::log::warn(
+                "jira",
+                &format!("updating the dates of {} from JIRA: {e:#}", project.id),
+            );
+            project
+        }
+    }
 }
 
 /// Dropped files are sent base64-encoded in JSON (the API only accepts JSON).
@@ -1370,14 +1456,23 @@ async fn refresh_issues(
         let cache = state.jira_cache.read().await;
         keys.iter().map(|k| cache.issues.get(k).cloned()).collect()
     };
-    let configured = state.config.read().await.jira.people_fields.clone();
+    let (people, dates) = {
+        let config = state.config.read().await;
+        (
+            config.jira.people_fields.clone(),
+            config.jira.date_field_names(),
+        )
+    };
     let issues = tokio::task::spawn_blocking(move || {
         // Field names are resolved once per round (one request).
-        let fields = jira::people_fields(&client, &configured)
-            .map(|f| f.found)
+        let fields = jira::configured_fields(&client, &people, &dates)
+            .map(|(people, dates)| jira::Fields {
+                people: people.found,
+                dates: dates.found,
+            })
             .unwrap_or_else(|e| {
-                crate::log::warn("jira", &format!("looking up JIRA people fields: {e:#}"));
-                Vec::new()
+                crate::log::warn("jira", &format!("looking up JIRA fields: {e:#}"));
+                jira::Fields::default()
             });
         let now = now_secs();
         keys.iter()
@@ -1434,6 +1529,8 @@ struct RefreshResult {
     /// Fetched title and authors (used for empty fields only).
     title: String,
     authors: Vec<String>,
+    /// The project's dates were updated from JIRA.
+    dates_changed: bool,
 }
 
 fn not_configured(what: &str, base_url: &str) -> ApiError {
@@ -1462,6 +1559,7 @@ async fn refresh_link(
         todos_found: 0,
         title: String::new(),
         authors: Vec::new(),
+        dates_changed: false,
     };
     match input.kind.as_str() {
         "jira" => {
@@ -1538,6 +1636,11 @@ async fn refresh_link(
         let store = store(&state).await?;
         let _guard = state.write_lock.lock().await;
         fill_project_links(&state, &store, &id).await?;
+        if input.kind == "jira" {
+            let project = store.load(&id)?;
+            let before = project.dates.clone();
+            result.dates_changed = sync_jira_dates(&state, &store, project).await.dates != before;
+        }
     }
     Ok(Json(result))
 }
@@ -1769,6 +1872,8 @@ struct JiraTestInput {
     /// A token typed into the form; empty means "the configured one".
     token: String,
     people_fields: Vec<String>,
+    #[serde(default)]
+    date_fields: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1776,6 +1881,7 @@ struct JiraTestResult {
     #[serde(flatten)]
     user: jira::User,
     people_fields: jira::PeopleFields,
+    date_fields: jira::PeopleFields,
 }
 
 /// Connection test for the settings page, using the values in the form.
@@ -1804,13 +1910,15 @@ async fn test_jira(
             return Err(StoreError::Invalid(problem).into());
         }
     };
-    let people_fields = input.people_fields;
+    let (people_fields, date_fields) = (input.people_fields, input.date_fields);
     let result = tokio::task::spawn_blocking(move || {
         let user = jira::myself(&client)?;
-        let people_fields = jira::people_fields(&client, &people_fields)?;
+        let (people_fields, date_fields) =
+            jira::configured_fields(&client, &people_fields, &date_fields)?;
         anyhow::Ok(JiraTestResult {
             user,
             people_fields,
+            date_fields,
         })
     })
     .await?
@@ -2057,6 +2165,14 @@ async fn refresh_links(state: &AppState) -> Result<()> {
             }
         }
     }
+    // Dates from JIRA issues.
+    if !config.jira.date_fields.is_empty() {
+        for project in scan.projects.into_iter().filter(|p| !p.archived) {
+            // The file is read again before it is changed.
+            let _guard = state.write_lock.lock().await;
+            sync_jira_dates(state, &store, project).await;
+        }
+    }
     Ok(())
 }
 
@@ -2245,6 +2361,14 @@ async fn put_settings(
     new.roles.available = clean_list(new.roles.available);
     new.dates.labels = clean_list(new.dates.labels);
     new.jira.people_fields = clean_list(new.jira.people_fields);
+    for rule in &mut new.jira.date_fields {
+        rule.project = rule.project.trim().to_ascii_uppercase();
+        rule.field = rule.field.trim().to_string();
+        rule.label = rule.label.trim().to_string();
+    }
+    new.jira
+        .date_fields
+        .retain(|r| !r.project.is_empty() || !r.field.is_empty());
     new.slack.todo_reactions = clean_list(
         new.slack
             .todo_reactions

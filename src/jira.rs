@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::atlassian::{self, JIRA, text, user};
 pub use crate::atlassian::{Client, User};
-use crate::config::JiraConfig;
+use crate::config::{JiraConfig, JiraDateField};
 use crate::paths::{MedusaHome, write_atomic};
 use crate::people;
 
@@ -36,7 +36,8 @@ pub struct PeopleField {
     pub name: String,
 }
 
-/// Configured people fields: those found in JIRA, and names that were not.
+/// Configured fields (people or dates): those found in JIRA, and names that
+/// were not.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PeopleFields {
     pub found: Vec<PeopleField>,
@@ -60,9 +61,25 @@ pub struct Issue {
     pub roles: Vec<Role>,
     /// `YYYY-MM-DD` or empty.
     pub due: String,
+    /// The configured date fields that were fetched (see
+    /// `JiraConfig::date_fields`), with an empty date if a field has no
+    /// value.
+    pub dates: Vec<FieldDate>,
     /// Unix seconds of the last refresh attempt.
     pub fetched_at: u64,
     pub error: String,
+}
+
+/// The value of a date field of an issue.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FieldDate {
+    /// The field's id, e.g. `duedate` or `customfield_10050`.
+    pub id: String,
+    /// The field's name as shown in JIRA, e.g. `Release Date`.
+    pub name: String,
+    /// `YYYY-MM-DD`, empty if the field has no value.
+    pub date: String,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -158,32 +175,53 @@ pub fn myself(client: &Client) -> Result<User> {
     Ok(user(&client.get("/rest/api/2/myself")?).unwrap_or_default())
 }
 
-/// Resolves configured people fields (names as shown in JIRA, or ids like
-/// `customfield_10042`) to field ids, using JIRA's field list.
-pub fn people_fields(client: &Client, configured: &[String]) -> Result<PeopleFields> {
-    let configured: Vec<&str> = configured
-        .iter()
-        .map(|f| f.trim())
-        .filter(|f| !f.is_empty())
-        .collect();
-    if configured.is_empty() {
-        return Ok(PeopleFields::default());
+/// Resolves the configured people and date fields (names as shown in JIRA,
+/// or ids like `customfield_10042`) to field ids, with one request for
+/// JIRA's field list.
+pub fn configured_fields(
+    client: &Client,
+    people: &[String],
+    dates: &[String],
+) -> Result<(PeopleFields, PeopleFields)> {
+    let clean = |list: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for f in list.iter().map(|f| f.trim()).filter(|f| !f.is_empty()) {
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(f)) {
+                out.push(f.to_string());
+            }
+        }
+        out
+    };
+    let (people, dates) = (clean(people), clean(dates));
+    if people.is_empty() && dates.is_empty() {
+        return Ok(Default::default());
     }
     let list = client.get("/rest/api/2/field")?;
-    Ok(resolve_fields(
-        &configured,
-        list.as_array().map(Vec::as_slice).unwrap_or(&[]),
+    let list = list.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    fn refs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+    Ok((
+        resolve_fields(&refs(&people), list),
+        resolve_fields(&refs(&dates), list),
     ))
 }
 
-pub fn issue(client: &Client, key: &str, people_fields: &[PeopleField]) -> Result<Issue> {
+/// The fields to fetch for issues: people fields and date fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fields {
+    pub people: Vec<PeopleField>,
+    pub dates: Vec<PeopleField>,
+}
+
+pub fn issue(client: &Client, key: &str, extra: &Fields) -> Result<Issue> {
     let mut fields = FIELDS.to_string();
-    for field in people_fields {
+    for field in extra.people.iter().chain(&extra.dates) {
         fields.push(',');
         fields.push_str(&field.id);
     }
     let value = client.get(&format!("/rest/api/2/issue/{key}?fields={fields}"))?;
-    Ok(parse_issue(key, &value, people_fields))
+    Ok(parse_issue(key, &value, extra))
 }
 
 /// The text of an issue for a summary: its fields, description and
@@ -284,7 +322,15 @@ fn users(v: &Value) -> Vec<User> {
         .collect()
 }
 
-fn parse_issue(key: &str, v: &Value, people_fields: &[PeopleField]) -> Issue {
+/// A date in a field value: `2027-03-01`, or the date of a date-time
+/// (`2027-03-01T10:00:00.000+0000`).
+fn field_date(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    let date = s.get(..10)?;
+    crate::project::is_valid_date(date).then(|| date.to_string())
+}
+
+fn parse_issue(key: &str, v: &Value, extra: &Fields) -> Issue {
     let fields = &v["fields"];
     let found = text(v, &["key"]);
     Issue {
@@ -298,7 +344,8 @@ fn parse_issue(key: &str, v: &Value, people_fields: &[PeopleField]) -> Issue {
         status_category: text(fields, &["status", "statusCategory", "key"]),
         issue_type: text(fields, &["issuetype", "name"]),
         assignee: user(&fields["assignee"]),
-        roles: people_fields
+        roles: extra
+            .people
             .iter()
             .map(|f| Role {
                 field: f.name.clone(),
@@ -307,6 +354,15 @@ fn parse_issue(key: &str, v: &Value, people_fields: &[PeopleField]) -> Issue {
             .filter(|r| !r.users.is_empty())
             .collect(),
         due: text(fields, &["duedate"]),
+        dates: extra
+            .dates
+            .iter()
+            .map(|f| FieldDate {
+                id: f.id.clone(),
+                name: f.name.clone(),
+                date: field_date(&fields[&f.id]).unwrap_or_default(),
+            })
+            .collect(),
         ..Default::default()
     }
 }
@@ -315,12 +371,12 @@ fn parse_issue(key: &str, v: &Value, people_fields: &[PeopleField]) -> Issue {
 /// the error is recorded.
 pub fn refresh(
     client: &Client,
-    people_fields: &[PeopleField],
+    fields: &Fields,
     cached: Option<&Issue>,
     key: &str,
     now: u64,
 ) -> Issue {
-    match issue(client, key, people_fields) {
+    match issue(client, key, fields) {
         Ok(mut issue) => {
             if issue.key.is_empty() {
                 issue.key = key.to_string();
@@ -338,6 +394,83 @@ pub fn refresh(
             issue
         }
     }
+}
+
+/// The JIRA project of an issue key (`AUTH` of `AUTH-123`).
+pub fn project_of(key: &str) -> &str {
+    key.rsplit_once('-').map_or(key, |(project, _)| project)
+}
+
+/// Whether a configured field (name or id) is `field`.
+fn is_field(configured: &str, field: &FieldDate) -> bool {
+    let configured = configured.trim();
+    field.id == configured || field.name.trim().eq_ignore_ascii_case(configured)
+}
+
+/// A project date taken from an issue (see [`project_dates`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProjectDate {
+    /// Identifies the date in the project's `## Dates` (its `jira` column):
+    /// the issue key, followed by the field's name if several date fields
+    /// apply to the issue.
+    pub source: String,
+    pub label: String,
+    /// `YYYY-MM-DD`, empty if the field has no value in JIRA.
+    pub date: String,
+}
+
+/// The project dates an issue provides under the configured rules (JIRA
+/// project and date field). Rules whose field was not fetched (e.g. not
+/// found in JIRA) are left out, so nothing is decided for them.
+pub fn project_dates(rules: &[JiraDateField], issue: &Issue) -> Vec<ProjectDate> {
+    let project = project_of(&issue.key);
+    let matching: Vec<(&JiraDateField, &FieldDate)> = rules
+        .iter()
+        .filter(|r| {
+            let p = r.project.trim();
+            p == "*" || p.eq_ignore_ascii_case(project)
+        })
+        .filter_map(|r| Some((r, issue.dates.iter().find(|f| is_field(&r.field, f))?)))
+        .collect();
+    let several = matching.len() > 1;
+    let mut out: Vec<ProjectDate> = Vec::new();
+    for (rule, field) in matching {
+        let name = if field.name.is_empty() {
+            &field.id
+        } else {
+            &field.name
+        };
+        let source = if several {
+            format!("{} {name}", issue.key)
+        } else {
+            issue.key.clone()
+        };
+        if out.iter().any(|d| d.source == source) {
+            continue;
+        }
+        let label = match rule.label.trim() {
+            "" => {
+                let summary = issue.summary.trim();
+                let base = if summary.is_empty() {
+                    issue.key.as_str()
+                } else {
+                    summary
+                };
+                if several {
+                    format!("{base} ({name})")
+                } else {
+                    base.to_string()
+                }
+            }
+            label => label.to_string(),
+        };
+        out.push(ProjectDate {
+            source,
+            label,
+            date: field.date.clone(),
+        });
+    }
+    out
 }
 
 /// The people of an issue as directory entries.
@@ -417,7 +550,7 @@ mod tests {
             "reporter":{"name":"bob","displayName":"Bob"}}}"#,
         )
         .unwrap();
-        let issue = parse_issue("AUTH-1", &json, &[]);
+        let issue = parse_issue("AUTH-1", &json, &Fields::default());
         assert_eq!(issue.summary, "Migrate");
         assert_eq!(issue.status, "In Progress");
         assert_eq!(issue.status_category, "indeterminate");
@@ -429,7 +562,7 @@ mod tests {
         assert_eq!(people[0].email, "jane@example.com");
         // Unassigned issues have `"assignee": null`.
         let json: Value = serde_json::from_str(r#"{"fields":{"assignee":null}}"#).unwrap();
-        let issue = parse_issue("X-1", &json, &[]);
+        let issue = parse_issue("X-1", &json, &Fields::default());
         assert!(issue.assignee.is_none());
     }
 
@@ -514,7 +647,14 @@ mod tests {
                 "customfield_10044":null}}"#,
         )
         .unwrap();
-        let issue = parse_issue("A-1", &json, &resolved.found);
+        let issue = parse_issue(
+            "A-1",
+            &json,
+            &Fields {
+                people: resolved.found.clone(),
+                ..Default::default()
+            },
+        );
         assert_eq!(issue.roles.len(), 2);
         assert_eq!(issue.roles[0].field, "PdM Lead");
         assert_eq!(issue.roles[0].users[0].name, "Jane Doe");
@@ -524,5 +664,94 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(names, vec!["Jane Doe", "Bob", "Eve"]);
+    }
+
+    #[test]
+    fn date_fields_and_project_dates() {
+        let fields = Fields {
+            dates: vec![
+                PeopleField {
+                    id: "customfield_10050".into(),
+                    name: "Release Date".into(),
+                },
+                PeopleField {
+                    id: "duedate".into(),
+                    name: "Due date".into(),
+                },
+                PeopleField {
+                    id: "customfield_10051".into(),
+                    name: "Go-live".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let json: Value = serde_json::from_str(
+            r#"{"key":"REL-12","fields":{"summary":"Release 3.2","duedate":"2027-02-01",
+                "customfield_10050":"2027-03-01T10:00:00.000+0000","customfield_10051":null}}"#,
+        )
+        .unwrap();
+        let issue = parse_issue("REL-12", &json, &fields);
+        let dates: Vec<_> = issue
+            .dates
+            .iter()
+            .map(|d| (d.id.as_str(), d.date.as_str()))
+            .collect();
+        assert_eq!(
+            dates,
+            vec![
+                ("customfield_10050", "2027-03-01"),
+                ("duedate", "2027-02-01"),
+                ("customfield_10051", ""),
+            ]
+        );
+        assert_eq!(project_of("REL-12"), "REL");
+
+        let rule = |project: &str, field: &str, label: &str| JiraDateField {
+            project: project.into(),
+            field: field.into(),
+            label: label.into(),
+        };
+        // One field: the issue key identifies the date, the summary labels it.
+        let rules = vec![rule("rel", "release date", ""), rule("AUTH", "duedate", "")];
+        assert_eq!(
+            project_dates(&rules, &issue),
+            vec![ProjectDate {
+                source: "REL-12".into(),
+                label: "Release 3.2".into(),
+                date: "2027-03-01".into(),
+            }]
+        );
+        // Several fields: the field name is added; unknown fields are left out.
+        let rules = vec![
+            rule("REL", "customfield_10050", "production"),
+            rule("*", "Due date", ""),
+            rule("REL", "Go-live", ""),
+            rule("REL", "Not fetched", ""),
+        ];
+        let got: Vec<_> = project_dates(&rules, &issue)
+            .into_iter()
+            .map(|d| (d.source, d.label, d.date))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "REL-12 Release Date".into(),
+                    "production".into(),
+                    "2027-03-01".into()
+                ),
+                (
+                    "REL-12 Due date".into(),
+                    "Release 3.2 (Due date)".into(),
+                    "2027-02-01".into()
+                ),
+                (
+                    "REL-12 Go-live".into(),
+                    "Release 3.2 (Go-live)".into(),
+                    String::new()
+                ),
+            ]
+        );
+        assert!(project_dates(&[rule("OTHER", "duedate", "")], &issue).is_empty());
     }
 }

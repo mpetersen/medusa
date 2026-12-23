@@ -1344,7 +1344,7 @@ async function viewProject(id) {
         todos: todos.map(({ text, done, due, created, completed, slack }) => ({ text, done, due, created, completed, slack })),
       })),
       people: p.people.map(({ name, email, role }) => ({ name, email, role })),
-      dates: p.dates.map(({ label, date }) => ({ label, date })),
+      dates: p.dates.map(({ label, date, jira }) => ({ label, date, jira: jira || "" })),
       meetings: p.meetings.map((m) => ({
         key: m.key || "",
         title: m.title,
@@ -1964,6 +1964,9 @@ async function viewProject(id) {
     // Slack todos were written to the project file: load them.
     if (r.todos_added) {
       toast(`${r.todos_added} new todo${r.todos_added === 1 ? "" : "s"} from Slack`);
+      reloadProject().catch(() => {});
+    } else if (r.dates_changed) {
+      // Dates were taken from the JIRA issue.
       reloadProject().catch(() => {});
     }
     return r;
@@ -3183,10 +3186,15 @@ async function viewProject(id) {
       cls: "dates",
       empty: "No dates yet.",
       add: "+ Add date",
-      blank: () => ({ label: "", date: "" }),
+      blank: () => ({ label: "", date: "", jira: "" }),
       view: (d) => [
         h("span", { class: `date-dot ${dateTone(d.date)}`, "aria-hidden": "true" }),
-        h("span", { class: "item-main" }, h("span", { class: "item-title" }, d.label), h("span", { class: "item-sub" }, relativeDate(d.date))),
+        h(
+          "span",
+          { class: "item-main" },
+          h("span", { class: "item-title" }, d.label),
+          h("span", { class: "item-sub" }, relativeDate(d.date), d.jira ? h("span", { title: "Kept up to date from this JIRA issue (Settings → JIRA → Date fields)" }, ` · from ${d.jira}`) : null),
+        ),
         h("span", { class: `date-value ${dateTone(d.date)}` }, formatDate(d.date)),
       ],
       editor: (d) => {
@@ -3195,9 +3203,10 @@ async function viewProject(id) {
         return {
           fields: [
             h("div", { class: "field-row" }, field("What", label), field("Date", date)),
+            d.jira ? h("p", { class: "muted small" }, `The date is taken from ${d.jira} in JIRA and updated from there; the label is yours.`) : null,
             h("datalist", { id: "date-labels" }, (st.date_labels || []).map((l) => h("option", { value: l }))),
           ],
-          read: () => ({ label: label.value.trim(), date: date.value }),
+          read: () => ({ label: label.value.trim(), date: date.value, jira: d.jira || "" }),
         };
       },
       isEmpty: (v) => !v.label && !v.date,
@@ -3553,6 +3562,15 @@ async function viewSettings() {
   const jiraMinutes = h("input", { type: "number", min: 5, value: config.jira.refresh_minutes });
   const jiraPeopleFields = autosize(h("textarea", { rows: 4, placeholder: "PdM Lead\nArchitect\nEngineering Lead\nPgM Lead" }));
   jiraPeopleFields.value = (config.jira.people_fields || []).join("\n");
+  const jiraDateFields = autosize(h("textarea", { rows: 3, placeholder: "REL Release Date = production\nAUTH Due date" }));
+  jiraDateFields.value = (config.jira.date_fields || []).map((r) => `${r.project} ${r.field}${r.label ? ` = ${r.label}` : ""}`).join("\n");
+  /** "REL Release Date = production" → { project, field, label }. */
+  const dateFieldRules = () =>
+    lines(jiraDateFields).map((line) => {
+      const [rule, ...label] = line.split("=");
+      const [project, ...field] = rule.trim().split(/\s+/);
+      return { project, field: field.join(" "), label: label.join("=").trim() };
+    });
 
   const wikiUrl = h("input", { type: "url", value: config.wiki.base_url, placeholder: "https://acme.atlassian.net/wiki" });
   const wikiEmail = h("input", { type: "email", value: config.wiki.email, placeholder: "you@example.com (Confluence Cloud only)" });
@@ -3746,6 +3764,7 @@ async function viewSettings() {
       token_env: jiraTokenEnv.value.trim(),
       refresh_minutes: Number(jiraMinutes.value) || 60,
       people_fields: lines(jiraPeopleFields),
+      date_fields: dateFieldRules(),
     };
     next.slack = {
       ...next.slack,
@@ -3801,13 +3820,17 @@ async function viewSettings() {
         token_env: jiraTokenEnv.value.trim(),
         token: jiraToken.value.trim(),
         people_fields: lines(jiraPeopleFields),
+        date_fields: dateFieldRules().map((r) => r.field).filter(Boolean),
       });
-      const found = me.people_fields.found.map((f) => (f.id.startsWith("customfield_") ? `${f.name} (${f.id})` : f.name));
-      const unknown = me.people_fields.unknown;
+      const named = (f) => (f.id.startsWith("customfield_") ? `${f.name} (${f.id})` : f.name);
+      const found = me.people_fields.found.map(named);
+      const foundDates = me.date_fields.found.map(named);
+      const unknown = [...me.people_fields.unknown, ...me.date_fields.unknown];
       toast(
         [
           `Connected to JIRA as ${me.name || me.email || me.id}.`,
           found.length ? `People fields found: ${found.join(", ")}.` : "",
+          foundDates.length ? `Date fields found: ${foundDates.join(", ")}.` : "",
           unknown.length ? `Not found in JIRA: ${unknown.join(", ")} (check the spelling).` : "",
           "Save the settings to use it.",
         ]
@@ -3980,6 +4003,17 @@ async function viewSettings() {
           "small",
           {},
           "One per line: JIRA fields that hold people, as named in JIRA (e.g. PdM Lead) or by id (e.g. customfield_10042). The assignee is always included. Test connection shows which fields were found.",
+        ),
+      ),
+      h(
+        "label",
+        {},
+        "Date fields",
+        jiraDateFields,
+        h(
+          "small",
+          {},
+          "One per line: a JIRA project (its key, or * for all) and a date field, as named in JIRA (e.g. Release Date, Due date) or by id (e.g. customfield_10050); optionally = a label (default: the issue's summary). The field's value of linked issues of that JIRA project is added to the project's dates and kept up to date.",
         ),
       ),
       h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testJira }, "Test connection")),

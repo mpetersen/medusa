@@ -161,6 +161,37 @@ pub struct JiraConfig {
     /// Fields holding people, besides assignee and reporter: names as shown
     /// in JIRA (e.g. `PdM Lead`) or ids (e.g. `customfield_10042`).
     pub people_fields: Vec<String>,
+    /// Date fields of issues that are added to the dates of the projects
+    /// linking them.
+    pub date_fields: Vec<JiraDateField>,
+}
+
+/// A date field of the issues of one JIRA project: its value becomes a
+/// date of the projects that link such an issue.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JiraDateField {
+    /// The JIRA project's key, e.g. `REL`; `*` for all projects.
+    pub project: String,
+    /// The field, as named in JIRA (e.g. `Release Date`, `Due date`) or by
+    /// id (e.g. `customfield_10050`, `duedate`).
+    pub field: String,
+    /// The label of the project date; empty: the issue's summary.
+    pub label: String,
+}
+
+impl JiraConfig {
+    /// The configured date fields (names or ids), each once.
+    pub fn date_field_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for rule in &self.date_fields {
+            let field = rule.field.trim();
+            if !field.is_empty() && !out.iter().any(|f| f.eq_ignore_ascii_case(field)) {
+                out.push(field.to_string());
+            }
+        }
+        out
+    }
 }
 
 impl Default for JiraConfig {
@@ -171,6 +202,7 @@ impl Default for JiraConfig {
             token_env: String::new(),
             refresh_minutes: 60,
             people_fields: Vec::new(),
+            date_fields: Vec::new(),
         }
     }
 }
@@ -317,6 +349,19 @@ impl Config {
         }
         if self.ai.timeout_seconds < 10 {
             bail!("the AI timeout must be at least 10 seconds");
+        }
+        for rule in &self.jira.date_fields {
+            let project = rule.project.trim();
+            if project.is_empty() || rule.field.trim().is_empty() {
+                bail!("a JIRA date field needs a JIRA project and a field");
+            }
+            if project != "*"
+                && !project
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                bail!("{project:?} is not a JIRA project key (e.g. REL, or * for all)");
+            }
         }
         if self.jira.refresh_minutes < 5 {
             bail!("JIRA refresh interval must be at least 5 minutes");

@@ -425,8 +425,13 @@ Set up in **Settings → JIRA**:
   These are usually custom fields with instance-specific ids, so they are
   configured by the name shown in JIRA (Medusa looks up the id) or by id
   (`customfield_10042`). Single- and multi-user fields are supported.
+- **Date fields:** dates of issues that become dates of the projects linking
+  them, one per line: a JIRA project (its key, or `*` for all) and a date
+  field, by name (`Release Date`, `Due date`) or id (`customfield_10050`,
+  `duedate`), optionally followed by `= label`, e.g.
+  `REL Release Date = production`. See below.
 - **Test connection** checks the values in the form, without saving them,
-  and reports which people fields were found.
+  and reports which people and date fields were found.
 
 For each JIRA link (`…/browse/KEY-123`, `…?selectedIssue=KEY-123`, …), Medusa
 fetches the issue's **summary, status, assignee, type, due date, and the
@@ -442,6 +447,26 @@ configured people fields** (not the priority or the author):
 - Status, assignee etc. are cached in `~/.medusa/index/jira.json` (derived
   data) and not written to `project.md`.
 - Uses the system's certificate store, so company CAs work.
+
+**Dates from JIRA:** for each JIRA link to an issue of a JIRA project with a
+configured date field, the field's value is added to the project's dates
+(labelled with the configured label, else the issue's summary; with several
+date fields for one issue, the field name is added). The `jira` column of
+the `## Dates` table names the issue (`REL-12`, or `REL-12 Release Date`
+with several fields):
+
+```markdown
+| What | Date | jira |
+| --- | --- | --- |
+| testing | 2027-01-15 | |
+| Release 3.2 | 2027-03-01 | REL-12 |
+```
+
+Such dates are kept up to date with each refresh of the issue: a changed
+date in JIRA changes the project's date, and the date is removed when the
+field is cleared in JIRA or the link is removed from the project. The label
+is yours to change. Rows without an issue in the `jira` column are never
+touched.
 
 Everyone found (assignee, people fields) is added to the **people
 directory**, see
@@ -795,8 +820,13 @@ labels = ["testing", "stage", "production"]   # suggestions for project dates
 [jira]
 base_url = "https://example.atlassian.net"
 people_fields = ["PdM Lead", "Architect"]
-refresh_interval = "1h"
+refresh_minutes = 60
 token_env = "MEDUSA_JIRA_TOKEN"   # optional; otherwise ~/.medusa/secrets/jira
+
+[[jira.date_fields]]          # dates of linked issues become project dates
+project = "REL"               # JIRA project key, or "*" for all
+field = "Release Date"        # name as shown in JIRA, or id (customfield_10050, duedate)
+label = "production"          # optional; default: the issue's summary
 
 [slack]
 token_env = ""            # optional, comma-separated variables; otherwise ~/.medusa/secrets/slack_tokens
