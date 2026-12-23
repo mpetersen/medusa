@@ -1466,9 +1466,19 @@ async fn refresh_issues(
     let issues = tokio::task::spawn_blocking(move || {
         // Field names are resolved once per round (one request).
         let fields = jira::configured_fields(&client, &people, &dates)
-            .map(|(people, dates)| jira::Fields {
-                people: people.found,
-                dates: dates.found,
+            .map(|(people, dates)| {
+                let unknown: Vec<String> =
+                    people.unknown.into_iter().chain(dates.unknown).collect();
+                if !unknown.is_empty() {
+                    crate::log::warn(
+                        "jira",
+                        &format!("fields not found in JIRA: {}", unknown.join(", ")),
+                    );
+                }
+                jira::Fields {
+                    people: people.found,
+                    dates: dates.found,
+                }
             })
             .unwrap_or_else(|e| {
                 crate::log::warn("jira", &format!("looking up JIRA fields: {e:#}"));
@@ -2395,6 +2405,19 @@ async fn put_settings(
     }
     new.save(&state.home)?;
     *state.config.write().await = new.clone();
+    // Other fields to fetch: cached issues are refreshed in the next round
+    // (within a minute) instead of after the refresh interval.
+    if new.jira.date_field_names() != old.jira.date_field_names()
+        || new.jira.people_fields != old.jira.people_fields
+    {
+        let mut cache = state.jira_cache.write().await;
+        for issue in cache.issues.values_mut() {
+            issue.fetched_at = 0;
+        }
+        if let Err(e) = cache.save(&state.home.jira_cache_file()) {
+            crate::log::warn("jira", &format!("saving the JIRA cache: {e:#}"));
+        }
+    }
 
     if port_changed {
         let restart = state.clone();

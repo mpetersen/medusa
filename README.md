@@ -451,7 +451,11 @@ configured people fields** (not the priority or the author):
 **Dates from JIRA:** for each JIRA link to an issue of a JIRA project with a
 configured date field, the field's value is added to the project's dates
 (labelled with the configured label, else the issue's summary; with several
-date fields for one issue, the field name is added). The `jira` column of
+date fields for one issue, the field name is added). The field may be a
+date, a date-time, a text or select field with a date in about any format
+(`2027-02-26`, `26/Feb/27`, `Feb 26, 2027`, `26.02.2027`, …; two-digit
+years are this century, numeric dates are day first unless that cannot be),
+or a version field (its release date; the earliest of several). The `jira` column of
 the `## Dates` table names the issue (`REL-12`, or `REL-12 Release Date`
 with several fields):
 

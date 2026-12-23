@@ -322,12 +322,126 @@ fn users(v: &Value) -> Vec<User> {
         .collect()
 }
 
-/// A date in a field value: `2027-03-01`, or the date of a date-time
-/// (`2027-03-01T10:00:00.000+0000`).
+/// A date in a field value: a date string in about any format (see
+/// [`parse_date`]), a timestamp in milliseconds, or an object with one (e.g. a
+/// version's `releaseDate`, a select option's `value`). Of a list (e.g. fix
+/// versions), the earliest date.
 fn field_date(v: &Value) -> Option<String> {
-    let s = v.as_str()?.trim();
-    let date = s.get(..10)?;
-    crate::project::is_valid_date(date).then(|| date.to_string())
+    match v {
+        Value::String(s) => parse_date(s),
+        Value::Number(n) => {
+            // Milliseconds since 1973 (not a number like story points).
+            let ms = n.as_i64().filter(|ms| *ms >= 100_000_000_000)?;
+            let t = jiff::Timestamp::from_millisecond(ms).ok()?;
+            Some(
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .date()
+                    .to_string(),
+            )
+        }
+        Value::Array(items) => items.iter().filter_map(field_date).min(),
+        Value::Object(map) => [
+            "releaseDate",
+            "userReleaseDate",
+            "date",
+            "value",
+            "startDate",
+            "userStartDate",
+        ]
+        .iter()
+        .find_map(|k| map.get(*k).and_then(field_date)),
+        _ => None,
+    }
+}
+
+/// A date (`YYYY-MM-DD`) in a string as JIRA (or a person) writes it:
+/// `2027-02-26`, `2027-02-26T10:00:00.000+0000`, `2027/02/26`, `20270226`,
+/// `26/Feb/27` (JIRA's display format), `26-Feb-2027`, `Feb 26, 2027`,
+/// `Thursday, 26 February 2027`, `26. Februar 2027`, `26.02.2027`,
+/// `02/26/2027`, with or without a time (`26/Feb/27 10:00 AM`). Month names
+/// are English or German. Two-digit years are in this century. Numeric dates
+/// are day first unless that cannot be (`02/26/27` is February 26th).
+fn parse_date(s: &str) -> Option<String> {
+    let s = s.trim();
+    let valid = |y: u32, m: u32, d: u32| {
+        let y = if y < 100 { 2000 + y } else { y };
+        let date = format!("{y:04}-{m:02}-{d:02}");
+        crate::project::is_valid_date(&date).then_some(date)
+    };
+    // ISO, possibly with a time.
+    if let Some(date) = s.get(..10).filter(|d| crate::project::is_valid_date(d)) {
+        return Some(date.to_string());
+    }
+    // Without a time: cut at the first word with one (`10:00`).
+    let s = s
+        .split_whitespace()
+        .take_while(|w| !w.contains(':'))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut numbers: Vec<&str> = Vec::new();
+    let mut month = None;
+    for token in s.split(|c: char| !c.is_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        let digits = token.trim_end_matches(|c: char| c.is_alphabetic());
+        if !digits.is_empty() {
+            // `1st`, `26th`
+            if !digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            numbers.push(digits);
+        } else if let Some(m) = month_number(token)
+            && month.replace(m).is_some()
+        {
+            return None;
+        }
+        // Other words (weekdays, "of", "AM") are ignored.
+    }
+    let n = |s: &str| s.parse::<u32>().ok();
+    match (month, numbers.as_slice()) {
+        (None, [ymd]) if ymd.len() == 8 => valid(n(&ymd[..4])?, n(&ymd[4..6])?, n(&ymd[6..])?),
+        (Some(m), [a, b]) => {
+            // The year has four digits; otherwise the day comes first
+            // (`26 Feb 27`, `Feb 26, 27`).
+            let (d, y) = if a.len() == 4 { (b, a) } else { (a, b) };
+            valid(n(y)?, m, n(d)?)
+        }
+        (None, [a, b, c]) if a.len() == 4 => valid(n(a)?, n(b)?, n(c)?),
+        (None, [a, b, c]) if c.len() == 4 || c.len() == 2 => {
+            let (a, b, y) = (n(a)?, n(b)?, n(c)?);
+            valid(y, b, a).or_else(|| valid(y, a, b))
+        }
+        _ => None,
+    }
+}
+
+/// The month (1–12) of an English or German month name or abbreviation.
+fn month_number(word: &str) -> Option<u32> {
+    let word = word.to_lowercase();
+    const MONTHS: [&[&str]; 12] = [
+        &["jan", "jän"],
+        &["feb"],
+        &["mar", "mär", "mrz"],
+        &["apr"],
+        &["may", "mai"],
+        &["jun"],
+        &["jul"],
+        &["aug"],
+        &["sep"],
+        &["oct", "okt"],
+        &["nov"],
+        &["dec", "dez"],
+    ];
+    let prefix: String = word.chars().take(3).collect();
+    if word.chars().count() < 3 {
+        return None;
+    }
+    MONTHS
+        .iter()
+        .position(|names| names.contains(&prefix.as_str()))
+        .map(|i| i as u32 + 1)
 }
 
 fn parse_issue(key: &str, v: &Value, extra: &Fields) -> Issue {
@@ -705,6 +819,55 @@ mod tests {
             ]
         );
         assert_eq!(project_of("REL-12"), "REL");
+        for (json, date) in [
+            (r#""2027-03-01""#, Some("2027-03-01")),
+            (
+                r#"[{"name":"3.2","releaseDate":"2027-05-01"},{"name":"3.1","releaseDate":"2027-04-01"}]"#,
+                Some("2027-04-01"),
+            ),
+            (r#"{"value":"2027-06-01"}"#, Some("2027-06-01")),
+            (r#"{"value":"High"}"#, None),
+            (r#"{"value":"3.2"}"#, None),
+            (
+                r#"{"name":"3.1","userReleaseDate":"26/Feb/27"}"#,
+                Some("2027-02-26"),
+            ),
+            ("1803636000000", Some("2027-02-26")),
+            ("5", None),
+            ("[]", None),
+            ("null", None),
+        ] {
+            let v: Value = serde_json::from_str(json).unwrap();
+            assert_eq!(field_date(&v).as_deref(), date, "{json}");
+        }
+        for (s, date) in [
+            ("2027-02-26", Some("2027-02-26")),
+            ("2027-02-26T10:00:00.000+0000", Some("2027-02-26")),
+            ("2027/02/26", Some("2027-02-26")),
+            ("20270226", Some("2027-02-26")),
+            ("26/Feb/27", Some("2027-02-26")),
+            ("26/Feb/27 10:00 AM", Some("2027-02-26")),
+            ("26/feb/2027", Some("2027-02-26")),
+            ("26-Feb-2027", Some("2027-02-26")),
+            ("Feb 26, 2027", Some("2027-02-26")),
+            ("February 26th, 2027", Some("2027-02-26")),
+            ("Friday, 26 February 2027", Some("2027-02-26")),
+            ("2027 Feb 26", Some("2027-02-26")),
+            ("26. Februar 2027", Some("2027-02-26")),
+            ("1. März 2027", Some("2027-03-01")),
+            ("3. Mrz. 27", Some("2027-03-03")),
+            ("26.02.2027", Some("2027-02-26")),
+            ("26.02.27", Some("2027-02-26")),
+            ("02/26/2027", Some("2027-02-26")),
+            ("03/02/2027", Some("2027-02-03")),
+            ("31/Feb/27", None),
+            ("Q1 2027", None),
+            ("3.2", None),
+            ("High", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_date(s).as_deref(), date, "{s}");
+        }
 
         let rule = |project: &str, field: &str, label: &str| JiraDateField {
             project: project.into(),
