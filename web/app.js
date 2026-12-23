@@ -1963,7 +1963,7 @@ async function viewProject(id) {
     if (!l.authors?.length && r.authors?.length) l.authors = r.authors;
     // Slack todos were written to the project file: load them.
     if (r.todos_added) {
-      toast(`${r.todos_added} new todo${r.todos_added === 1 ? "" : "s"} from Slack`);
+      toast(`${r.todos_added} new todo${r.todos_added === 1 ? "" : "s"} from ${l.kind === "jira" ? "JIRA" : "Slack"}`);
       reloadProject().catch(() => {});
     } else if (r.dates_changed) {
       // Dates were taken from the JIRA issue.
@@ -3571,6 +3571,23 @@ async function viewSettings() {
       const [project, ...field] = rule.trim().split(/\s+/);
       return { project, field: field.join(" "), label: label.join("=").trim() };
     });
+  const jiraStatusTodos = autosize(h("textarea", { rows: 2, placeholder: 'IMPL "Code Review" 5 true "Finish Code Review"' }));
+  const quoted = (s) => (/^[^\s"]+$/.test(s) ? s : `"${s}"`);
+  jiraStatusTodos.value = (config.jira.status_todos || [])
+    .map((r) => `${r.project} ${quoted(r.status)} ${r.days} ${r.assigned_to_me} ${quoted(r.text)}`)
+    .join("\n");
+  /** 'IMPL "Code Review" 5 true "Finish Code Review"' → { project, status, days, assigned_to_me, text }. */
+  const statusTodoRules = () =>
+    lines(jiraStatusTodos).map((line, i) => {
+      const words = [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
+      const [project, status, days, mine, ...text] = words;
+      const bad = (why) => new Error(`Status todos, line ${i + 1}: ${why} (e.g. IMPL "Code Review" 5 true "Finish Code Review").`);
+      if (!/^\d+$/.test(days || "")) throw bad("the days must be a number");
+      const assigned = { true: true, yes: true, me: true, false: false, no: false, all: false }[(mine || "").toLowerCase()];
+      if (assigned === undefined) throw bad("after the days: true (only issues assigned to you) or false");
+      if (!text.length) throw bad("the todo's text is missing");
+      return { project, status, days: Number(days), assigned_to_me: assigned, text: text.join(" ") };
+    });
 
   const wikiUrl = h("input", { type: "url", value: config.wiki.base_url, placeholder: "https://acme.atlassian.net/wiki" });
   const wikiEmail = h("input", { type: "email", value: config.wiki.email, placeholder: "you@example.com (Confluence Cloud only)" });
@@ -3746,6 +3763,13 @@ async function viewSettings() {
 
   /** Saves the form; returns false on errors (already reported). */
   async function saveSettings({ quiet = false } = {}) {
+    let statusTodos;
+    try {
+      statusTodos = statusTodoRules();
+    } catch (err) {
+      toast(err.message, "error");
+      return false;
+    }
     const next = structuredClone(config);
     next.storage.root = root.value;
     next.storage.ignore = lines(ignore);
@@ -3765,6 +3789,7 @@ async function viewSettings() {
       refresh_minutes: Number(jiraMinutes.value) || 60,
       people_fields: lines(jiraPeopleFields),
       date_fields: dateFieldRules(),
+      status_todos: statusTodos,
     };
     next.slack = {
       ...next.slack,
@@ -4014,6 +4039,17 @@ async function viewSettings() {
           "small",
           {},
           "One per line: a JIRA project (its key, or * for all) and a date field, as named in JIRA (e.g. Release Date, Due date) or by id (e.g. customfield_10050); optionally = a label (default: the issue's summary). The field's value of linked issues of that JIRA project is added to the project's dates and kept up to date.",
+        ),
+      ),
+      h(
+        "label",
+        {},
+        "Status todos",
+        jiraStatusTodos,
+        h(
+          "small",
+          {},
+          'One per line: a JIRA project (its key, or * for all), a status, days, true or false, and a todo, e.g. IMPL "Code Review" 5 true "Finish Code Review". When a linked issue of that JIRA project has been in the status for that many days (0: right away), and — with true — is assigned to you, the todo is added to its link, once each time the issue enters the status. Quote values with spaces.',
         ),
       ),
       h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: testJira }, "Test connection")),

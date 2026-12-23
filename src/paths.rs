@@ -94,6 +94,12 @@ impl MedusaHome {
         self.root.join("slack.json")
     }
 
+    /// JIRA status todos already added (see `jira::TodoState`). Not in
+    /// `index/`: deleting it would bring back todos you deleted.
+    pub fn jira_todos_file(&self) -> PathBuf {
+        self.root.join("jira_todos.json")
+    }
+
     /// People directory used for autocomplete.
     pub fn people_file(&self) -> PathBuf {
         self.root.join("people.json")

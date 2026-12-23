@@ -13,7 +13,7 @@ with any editor.
 > tags, links, people with roles, project dates, archiving, the web UI, settings, and
 > install / start / stop / uninstall with auto-launch; todos for projects and
 > links; JIRA, wiki and Slack data for links (Slack: todos from monitored
-> threads) and people autocomplete; meetings dropped from Outlook; AI summaries
+> threads) and people autocomplete; todos from JIRA status changes; meetings dropped from Outlook; AI summaries
 > of links. Everything else is
 > planned; see the [Roadmap](#roadmap).
 
@@ -95,6 +95,8 @@ The installer:
    ├── secrets/            # API tokens (file permissions 0600)
    ├── medusa.env          # optional environment variables (e.g. secrets)
    ├── people.json         # people directory for autocomplete
+   ├── slack.json          # Slack messages already turned into todos
+   ├── jira_todos.json     # JIRA status todos already added
    ├── index/              # derived data, e.g. jira.json (safe to delete)
    └── logs/               # medusa.log: errors and warnings (rotated at 5 MB)
    ```
@@ -430,6 +432,11 @@ Set up in **Settings → JIRA**:
   field, by name (`Release Date`, `Due date`) or id (`customfield_10050`,
   `duedate`), optionally followed by `= label`, e.g.
   `REL Release Date = production`. See below.
+- **Status todos:** todos added to JIRA links when the issue has been in a
+  status for a while, one per line: a JIRA project (key, or `*`), the
+  status, the days, `true` (only issues assigned to you) or `false`, and
+  the todo's text, e.g. `IMPL "Code Review" 5 true "Finish Code Review"`.
+  See below.
 - **Test connection** checks the values in the form, without saving them,
   and reports which people and date fields were found.
 
@@ -471,6 +478,23 @@ date in JIRA changes the project's date, and the date is removed when the
 field is cleared in JIRA or the link is removed from the project. The label
 is yours to change. Rows without an issue in the `jira` column are never
 touched.
+
+**Todos from JIRA status changes:** for each JIRA link to an issue of a
+JIRA project with a configured status todo, the todo is added to the link
+once the issue has been in the status for the configured number of days
+(`0`: right away; counted from the issue's last change to that status in
+its history, or its creation). With `true`, only issues assigned to you
+(the user of the JIRA token) get the todo. Each todo is added once each
+time the issue enters the status, even if you delete it (remembered in
+`~/.medusa/jira_todos.json`; forgotten when the link is removed). The todo
+names the issue:
+
+```markdown
+- [ ] Finish Code Review (created: 2026-12-23, jira: IMPL-7)
+```
+
+The status is checked with each refresh of the issue (and with **↻**), the
+delay every minute.
 
 Everyone found (assignee, people fields) is added to the **people
 directory**, see
@@ -659,8 +683,8 @@ action items, and check-in summaries.
 ## Todos
 
 - Todos belong to a project (or to a global inbox if they cannot be assigned).
-- Sources: manual entry, Slack mentions, Slack reactions, meeting action items,
-  check-ins.
+- Sources: manual entry, Slack mentions, Slack reactions, JIRA status
+  changes, meeting action items, check-ins.
 - Each todo links back to its source (Slack thread, meeting note, check-in).
 - Todos can have a due date and be completed in the web UI or directly in
   Obsidian.
@@ -831,6 +855,13 @@ token_env = "MEDUSA_JIRA_TOKEN"   # optional; otherwise ~/.medusa/secrets/jira
 project = "REL"               # JIRA project key, or "*" for all
 field = "Release Date"        # name as shown in JIRA, or id (customfield_10050, duedate)
 label = "production"          # optional; default: the issue's summary
+
+[[jira.status_todos]]         # todos for linked issues in a status
+project = "IMPL"              # JIRA project key, or "*" for all
+status = "Code Review"        # as named in JIRA
+days = 5                      # days in the status before the todo is added (0: right away)
+assigned_to_me = true         # only issues assigned to you
+text = "Finish Code Review"
 
 [slack]
 token_env = ""            # optional, comma-separated variables; otherwise ~/.medusa/secrets/slack_tokens

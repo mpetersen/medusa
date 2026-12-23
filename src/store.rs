@@ -828,8 +828,9 @@ impl Store {
         Ok(changed)
     }
 
-    /// Appends todos (e.g. from Slack) to the link with `url`, skipping those
-    /// whose Slack id is already there. Also sets the created date of the
+    /// Appends todos (e.g. from Slack or JIRA) to the link with `url`,
+    /// skipping those whose Slack id is already there, and JIRA todos whose
+    /// text the link already has for the issue. Also sets the created date of the
     /// link's Slack todos to the date of their message (earlier versions used
     /// the date they were added). Returns how many todos were added.
     pub fn add_link_todos(&self, id: &str, url: &str, todos: &[Todo]) -> Result<usize> {
@@ -842,16 +843,26 @@ impl Store {
         let Some(link) = doc.links.iter_mut().find(|l| l.url == url) else {
             return Ok(0);
         };
-        let slack_id = |t: &Todo| {
+        let attr = |t: &Todo, key: &str| {
             t.extra
                 .iter()
-                .find(|(k, _)| k == "slack")
+                .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
         };
+        let slack_id = |t: &Todo| attr(t, "slack");
         let mut added = 0;
         for todo in todos {
             let id = slack_id(todo);
             if id.is_some() && link.todos.iter().any(|t| slack_id(t) == id) {
+                continue;
+            }
+            let issue = attr(todo, "jira");
+            if issue.is_some()
+                && link
+                    .todos
+                    .iter()
+                    .any(|t| !t.done && t.text == todo.text && attr(t, "jira") == issue)
+            {
                 continue;
             }
             link.todos.push(todo.clone());
@@ -2129,6 +2140,52 @@ mod tests {
         assert_eq!(s.add_link_todos("X", url, &[]).unwrap(), 0);
         let p = s.load("X").unwrap();
         assert_eq!(p.links[0].todos[0].created, "2023-11-14");
+    }
+
+    #[test]
+    fn jira_status_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let url = "https://acme.atlassian.net/browse/IMPL-7";
+        let mut new = input("X", "");
+        new.links = vec![LinkDto {
+            url: url.into(),
+            kind: "jira".into(),
+            ..Default::default()
+        }];
+        s.create(new).unwrap();
+        let todo = Todo {
+            text: "Finish Code Review".into(),
+            created: "2026-12-23".into(),
+            extra: vec![("jira".into(), "IMPL-7".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            s.add_link_todos("X", url, std::slice::from_ref(&todo))
+                .unwrap(),
+            1
+        );
+        // An open todo with the same text for the issue is not added twice.
+        assert_eq!(
+            s.add_link_todos("X", url, std::slice::from_ref(&todo))
+                .unwrap(),
+            0
+        );
+        let text = std::fs::read_to_string(dir.path().join("X/project.md")).unwrap();
+        assert!(
+            text.contains("- [ ] Finish Code Review (created: 2026-12-23, jira: IMPL-7)"),
+            "{text}"
+        );
+        // The attribute survives edits in the web UI.
+        let p = s.load("X").unwrap();
+        let mut edit = input("X", "");
+        edit.links = p.links.clone();
+        edit.links[0].todos[0].done = true;
+        s.update("X", edit).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("X/project.md")).unwrap();
+        assert!(text.contains("jira: IMPL-7"), "{text}");
+        // Done: a new time in the status gets a new todo.
+        assert_eq!(s.add_link_todos("X", url, &[todo]).unwrap(), 1);
     }
 
     #[test]

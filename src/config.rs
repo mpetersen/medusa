@@ -164,6 +164,27 @@ pub struct JiraConfig {
     /// Date fields of issues that are added to the dates of the projects
     /// linking them.
     pub date_fields: Vec<JiraDateField>,
+    /// Todos added to JIRA links whose issue has been in a status for a
+    /// while.
+    pub status_todos: Vec<JiraStatusTodo>,
+}
+
+/// A todo for linked issues of one JIRA project that are in a status: added
+/// to the link once the issue has been in the status for `days` days.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JiraStatusTodo {
+    /// The JIRA project's key, e.g. `IMPL`; `*` for all projects.
+    pub project: String,
+    /// The status as named in JIRA, e.g. `Code Review` (any case).
+    pub status: String,
+    /// Days the issue has been in the status before the todo is added (0:
+    /// right away).
+    pub days: u32,
+    /// Only for issues assigned to you (the user of the JIRA token).
+    pub assigned_to_me: bool,
+    /// The todo's text.
+    pub text: String,
 }
 
 /// A date field of the issues of one JIRA project: its value becomes a
@@ -203,6 +224,7 @@ impl Default for JiraConfig {
             refresh_minutes: 60,
             people_fields: Vec::new(),
             date_fields: Vec::new(),
+            status_todos: Vec::new(),
         }
     }
 }
@@ -355,12 +377,17 @@ impl Config {
             if project.is_empty() || rule.field.trim().is_empty() {
                 bail!("a JIRA date field needs a JIRA project and a field");
             }
-            if project != "*"
-                && !project
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
+            if !is_project_key(project) {
                 bail!("{project:?} is not a JIRA project key (e.g. REL, or * for all)");
+            }
+        }
+        for rule in &self.jira.status_todos {
+            let project = rule.project.trim();
+            if project.is_empty() || rule.status.trim().is_empty() || rule.text.trim().is_empty() {
+                bail!("a JIRA status todo needs a JIRA project, a status and a text");
+            }
+            if !is_project_key(project) {
+                bail!("{project:?} is not a JIRA project key (e.g. IMPL, or * for all)");
             }
         }
         if self.jira.refresh_minutes < 5 {
@@ -368,6 +395,15 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// A JIRA project key (`REL`), or `*` for all projects.
+fn is_project_key(project: &str) -> bool {
+    project == "*"
+        || (!project.is_empty()
+            && project
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
 #[cfg(test)]

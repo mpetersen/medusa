@@ -66,6 +66,8 @@ pub struct AppState {
     wiki_cache: RwLock<wiki::Cache>,
     /// Slack thread data and handled messages (`~/.medusa/slack.json`).
     slack_state: RwLock<slack::State>,
+    /// JIRA status todos already added (`~/.medusa/jira_todos.json`).
+    jira_todos: RwLock<jira::TodoState>,
     /// Result of the last check for a newer version.
     update: RwLock<update::Info>,
     /// AI summaries being written (and recently written).
@@ -80,8 +82,10 @@ pub async fn run(home: MedusaHome) -> Result<()> {
     let jira_cache = jira::Cache::load(&home.jira_cache_file());
     let wiki_cache = wiki::Cache::load(&home.wiki_cache_file());
     let slack_state = slack::State::load(&home.slack_state_file());
+    let jira_todos = jira::TodoState::load(&home.jira_todos_file());
     let state = Arc::new(AppState {
         slack_state: RwLock::new(slack_state),
+        jira_todos: RwLock::new(jira_todos),
         update: RwLock::new(update::Info::default()),
         summary_jobs: Default::default(),
         jira_cache: RwLock::new(jira_cache),
@@ -1456,14 +1460,15 @@ async fn refresh_issues(
         let cache = state.jira_cache.read().await;
         keys.iter().map(|k| cache.issues.get(k).cloned()).collect()
     };
-    let (people, dates) = {
+    let (people, dates, status_rules) = {
         let config = state.config.read().await;
         (
             config.jira.people_fields.clone(),
             config.jira.date_field_names(),
+            config.jira.status_todos.clone(),
         )
     };
-    let issues = tokio::task::spawn_blocking(move || {
+    let (issues, myself) = tokio::task::spawn_blocking(move || {
         // Field names are resolved once per round (one request).
         let fields = jira::configured_fields(&client, &people, &dates)
             .map(|(people, dates)| {
@@ -1485,10 +1490,26 @@ async fn refresh_issues(
                 jira::Fields::default()
             });
         let now = now_secs();
-        keys.iter()
+        let issues = keys
+            .iter()
             .zip(&cached)
-            .map(|(key, old)| jira::refresh(&client, &fields, old.as_ref(), key, now))
-            .collect::<Vec<_>>()
+            .map(|(key, old)| {
+                let mut issue = jira::refresh(&client, &fields, old.as_ref(), key, now);
+                jira::track_status(&client, &status_rules, old.as_ref(), &mut issue, now);
+                issue
+            })
+            .collect::<Vec<_>>();
+        // Who you are, for status todos of issues assigned to you.
+        let myself = if status_rules.iter().any(|r| r.assigned_to_me) {
+            jira::myself(&client)
+                .inspect_err(|e| {
+                    crate::log::warn("jira", &format!("looking up the JIRA user: {e:#}"))
+                })
+                .ok()
+        } else {
+            None
+        };
+        (issues, myself)
     })
     .await?;
 
@@ -1497,6 +1518,9 @@ async fn refresh_issues(
         let mut cache = state.jira_cache.write().await;
         for issue in &issues {
             cache.issues.insert(issue.key.clone(), issue.clone());
+        }
+        if myself.is_some() {
+            cache.myself = myself;
         }
         cache.save(&state.home.jira_cache_file())?;
     }
@@ -1532,7 +1556,7 @@ struct RefreshResult {
     wiki: Option<wiki::Page>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slack: Option<slack::Thread>,
-    /// Todos added to the project (monitored Slack links).
+    /// Todos added to the project (monitored Slack links, JIRA status todos).
     todos_added: usize,
     /// Messages found that should be todos (new or already handled).
     todos_found: usize,
@@ -1649,7 +1673,9 @@ async fn refresh_link(
         if input.kind == "jira" {
             let project = store.load(&id)?;
             let before = project.dates.clone();
-            result.dates_changed = sync_jira_dates(&state, &store, project).await.dates != before;
+            let project = sync_jira_dates(&state, &store, project).await;
+            result.dates_changed = project.dates != before;
+            result.todos_added = apply_jira_todos(&state, &store, &[project]).await;
         }
     }
     Ok(Json(result))
@@ -2177,13 +2203,120 @@ async fn refresh_links(state: &AppState) -> Result<()> {
     }
     // Dates from JIRA issues.
     if !config.jira.date_fields.is_empty() {
-        for project in scan.projects.into_iter().filter(|p| !p.archived) {
+        for project in scan.projects.iter().filter(|p| !p.archived).cloned() {
             // The file is read again before it is changed.
             let _guard = state.write_lock.lock().await;
             sync_jira_dates(state, &store, project).await;
         }
     }
+    // Todos from the status of JIRA issues.
+    {
+        let _guard = state.write_lock.lock().await;
+        apply_jira_todos(state, &store, &scan.projects).await;
+        forget_unlinked_jira_todos(state, &config, &scan.projects).await;
+    }
     Ok(())
+}
+
+/// The JIRA issue keys of a project's links to the configured JIRA server,
+/// with the link URLs (the first link of each issue).
+fn jira_links(config: &Config, project: &Project) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for link in &project.links {
+        if link.kind != "jira" || !jira::is_configured_host(&config.jira, &link.url) {
+            continue;
+        }
+        if let Some(key) = jira::issue_key(&link.url)
+            && !out.iter().any(|(k, _)| *k == key)
+        {
+            out.push((key, link.url.clone()));
+        }
+    }
+    out
+}
+
+/// Adds the JIRA status todos that are due (see `JiraConfig::status_todos`)
+/// to the JIRA links of the (active) projects, each once. Callers hold the
+/// write lock. Returns the number of todos added; errors are logged.
+async fn apply_jira_todos(state: &AppState, store: &Store, projects: &[Project]) -> usize {
+    let config = state.config.read().await.clone();
+    if config.jira.status_todos.is_empty() || config.jira.base_url.trim().is_empty() {
+        return 0;
+    }
+    let now = now_secs();
+    let today = today();
+    let cache = state.jira_cache.read().await;
+    let mut todo_state = state.jira_todos.write().await;
+    let mut added = 0;
+    let mut changed = false;
+    for project in projects.iter().filter(|p| !p.archived) {
+        for (key, url) in jira_links(&config, project) {
+            let Some(issue) = cache.issues.get(&key) else {
+                continue;
+            };
+            let due: Vec<jira::StatusTodo> =
+                jira::status_todos(&config.jira.status_todos, issue, cache.myself.as_ref(), now)
+                    .into_iter()
+                    .filter(|t| !todo_state.is_handled(&project.id, &key, t))
+                    .collect();
+            if due.is_empty() {
+                continue;
+            }
+            let todos: Vec<crate::todos::Todo> = due
+                .iter()
+                .map(|t| crate::todos::Todo {
+                    text: t.text.clone(),
+                    created: today.clone(),
+                    extra: vec![("jira".into(), key.clone())],
+                    ..Default::default()
+                })
+                .collect();
+            match store.add_link_todos(&project.id, &url, &todos) {
+                Ok(n) => {
+                    added += n;
+                    for t in &due {
+                        todo_state.mark_handled(&project.id, &key, t, now);
+                    }
+                    changed = true;
+                }
+                Err(e) => crate::log::warn(
+                    "jira",
+                    &format!("adding status todos of {key} to {}: {e:#}", project.id),
+                ),
+            }
+        }
+    }
+    if changed && let Err(e) = todo_state.save(&state.home.jira_todos_file()) {
+        crate::log::warn("jira", &format!("saving the JIRA todo state: {e:#}"));
+    }
+    added
+}
+
+/// Forgets the status todos of issues that projects no longer link (a link
+/// added again gets its todos again). Callers hold the write lock.
+async fn forget_unlinked_jira_todos(state: &AppState, config: &Config, projects: &[Project]) {
+    // Without a JIRA server, no link counts as one: keep everything.
+    if config.jira.base_url.trim().is_empty() {
+        return;
+    }
+    let linked: Vec<(String, Vec<String>)> = projects
+        .iter()
+        .map(|p| {
+            let keys = jira_links(config, p).into_iter().map(|(k, _)| k).collect();
+            (p.id.clone(), keys)
+        })
+        .collect();
+    let mut todo_state = state.jira_todos.write().await;
+    let is_linked = |project: &str, key: &str| {
+        linked
+            .iter()
+            .any(|(id, keys)| id == project && keys.iter().any(|k| k == key))
+    };
+    if todo_state.forget_except(&is_linked)
+        && let Err(e) = todo_state.save(&state.home.jira_todos_file())
+    {
+        crate::log::warn("jira", &format!("saving the JIRA todo state: {e:#}"));
+    }
 }
 
 /// Slack threads: monitored ones every polling interval (new todos), others
@@ -2379,6 +2512,14 @@ async fn put_settings(
     new.jira
         .date_fields
         .retain(|r| !r.project.is_empty() || !r.field.is_empty());
+    for rule in &mut new.jira.status_todos {
+        rule.project = rule.project.trim().to_ascii_uppercase();
+        rule.status = rule.status.trim().to_string();
+        rule.text = rule.text.trim().to_string();
+    }
+    new.jira
+        .status_todos
+        .retain(|r| !r.project.is_empty() || !r.status.is_empty() || !r.text.is_empty());
     new.slack.todo_reactions = clean_list(
         new.slack
             .todo_reactions
@@ -2409,6 +2550,7 @@ async fn put_settings(
     // (within a minute) instead of after the refresh interval.
     if new.jira.date_field_names() != old.jira.date_field_names()
         || new.jira.people_fields != old.jira.people_fields
+        || new.jira.status_todos != old.jira.status_todos
     {
         let mut cache = state.jira_cache.write().await;
         for issue in cache.issues.values_mut() {

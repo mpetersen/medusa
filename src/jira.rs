@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::atlassian::{self, JIRA, text, user};
 pub use crate::atlassian::{Client, User};
-use crate::config::{JiraConfig, JiraDateField};
+use crate::config::{JiraConfig, JiraDateField, JiraStatusTodo};
 use crate::paths::{MedusaHome, write_atomic};
 use crate::people;
 
@@ -65,6 +65,10 @@ pub struct Issue {
     /// `JiraConfig::date_fields`), with an empty date if a field has no
     /// value.
     pub dates: Vec<FieldDate>,
+    /// When the issue entered its status (Unix seconds); only known (else 0)
+    /// if a status todo rule watches the status (see
+    /// `JiraConfig::status_todos`).
+    pub status_since: u64,
     /// Unix seconds of the last refresh attempt.
     pub fetched_at: u64,
     pub error: String,
@@ -87,6 +91,8 @@ pub struct FieldDate {
 pub struct Cache {
     /// By issue key.
     pub issues: BTreeMap<String, Issue>,
+    /// The user of the token (for status todos of issues assigned to you).
+    pub myself: Option<User>,
 }
 
 impl Cache {
@@ -587,6 +593,240 @@ pub fn project_dates(rules: &[JiraDateField], issue: &Issue) -> Vec<ProjectDate>
     out
 }
 
+/// Whether a rule's JIRA project (`IMPL`, or `*`) covers the issue.
+fn covers(rule_project: &str, key: &str) -> bool {
+    let p = rule_project.trim();
+    p == "*" || p.eq_ignore_ascii_case(project_of(key))
+}
+
+/// Whether some status todo rule applies to the issue's current status (then
+/// the time it entered the status is needed).
+pub fn status_watched(rules: &[JiraStatusTodo], issue: &Issue) -> bool {
+    !issue.status.is_empty()
+        && rules.iter().any(|r| {
+            covers(&r.project, &issue.key) && r.status.trim().eq_ignore_ascii_case(&issue.status)
+        })
+}
+
+/// A JIRA timestamp (`2026-12-20T10:00:00.000+0100`, or RFC 3339) as Unix
+/// seconds.
+fn timestamp(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let t = s.parse::<jiff::Timestamp>().ok().or_else(|| {
+        jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%.f%z", s)
+            .or_else(|_| jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%z", s))
+            .ok()?
+            .to_timestamp()
+            .ok()
+    })?;
+    u64::try_from(t.as_second()).ok()
+}
+
+/// When the issue last entered `status`, from its change histories (each
+/// `{ "created": …, "items": [{ "field": "status", "toString": … }] }`).
+fn entered_status(histories: &[Value], status: &str) -> Option<u64> {
+    histories
+        .iter()
+        .filter(|h| {
+            h["items"].as_array().is_some_and(|items| {
+                items.iter().any(|i| {
+                    i["field"].as_str() == Some("status")
+                        && i["toString"]
+                            .as_str()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case(status.trim()))
+                })
+            })
+        })
+        .filter_map(|h| timestamp(h["created"].as_str()?))
+        .max()
+}
+
+/// When the issue entered its current status (Unix seconds): the last change
+/// to it in the changelog, else (never changed) when the issue was created.
+pub fn status_since(client: &Client, key: &str, status: &str) -> Result<u64> {
+    let v = client.get(&format!(
+        "/rest/api/2/issue/{key}?fields=created,status&expand=changelog"
+    ))?;
+    let changelog = &v["changelog"];
+    let mut histories: Vec<Value> = changelog["histories"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    // Jira Cloud includes only the first 100 changes: read the last ones.
+    let total = changelog["total"].as_u64().unwrap_or(0);
+    if total > histories.len() as u64 {
+        let start = total.saturating_sub(100);
+        match client.get(&format!(
+            "/rest/api/2/issue/{key}/changelog?startAt={start}&maxResults=100"
+        )) {
+            Ok(page) => histories.extend(page["values"].as_array().cloned().unwrap_or_default()),
+            Err(e) => crate::log::warn("jira", &format!("reading the changelog of {key}: {e:#}")),
+        }
+    }
+    entered_status(&histories, status)
+        .or_else(|| timestamp(&text(&v["fields"], &["created"])))
+        .ok_or_else(|| anyhow::anyhow!("{key}: no time found for the status {status:?}"))
+}
+
+/// Sets `issue.status_since` if a status todo rule watches its status: kept
+/// from the cached issue if the status is the same, else read from JIRA (on
+/// errors: now, so the delay starts when Medusa saw the status).
+pub fn track_status(
+    client: &Client,
+    rules: &[JiraStatusTodo],
+    cached: Option<&Issue>,
+    issue: &mut Issue,
+    now: u64,
+) {
+    if !issue.error.is_empty() {
+        return;
+    }
+    if !status_watched(rules, issue) {
+        issue.status_since = 0;
+        return;
+    }
+    if let Some(old) = cached.filter(|o| {
+        o.status_since > 0 && o.status.eq_ignore_ascii_case(&issue.status) && o.error.is_empty()
+    }) {
+        issue.status_since = old.status_since;
+        return;
+    }
+    issue.status_since = status_since(client, &issue.key, &issue.status).unwrap_or_else(|e| {
+        crate::log::warn(
+            "jira",
+            &format!("when {} entered {:?}: {e:#}", issue.key, issue.status),
+        );
+        now
+    });
+}
+
+/// Whether `user` is `me` (by id, else by email).
+fn is_me(user: &User, me: &User) -> bool {
+    (!me.id.is_empty() && user.id == me.id)
+        || (!me.email.is_empty() && user.email.eq_ignore_ascii_case(&me.email))
+}
+
+/// A todo due for an issue under a status todo rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusTodo {
+    pub status: String,
+    /// When the issue entered the status (Unix seconds).
+    pub since: u64,
+    pub text: String,
+}
+
+/// The todos the rules give for an issue now: its status matches, it has
+/// been in it long enough, and (if the rule says so) it is assigned to `me`.
+/// Issues whose status time is unknown give none.
+pub fn status_todos(
+    rules: &[JiraStatusTodo],
+    issue: &Issue,
+    me: Option<&User>,
+    now: u64,
+) -> Vec<StatusTodo> {
+    if !issue.error.is_empty() || issue.status_since == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<StatusTodo> = Vec::new();
+    for rule in rules {
+        let text = rule.text.trim();
+        let matches = covers(&rule.project, &issue.key)
+            && rule.status.trim().eq_ignore_ascii_case(&issue.status)
+            && !text.is_empty()
+            && now >= issue.status_since + u64::from(rule.days) * 86_400
+            && (!rule.assigned_to_me
+                || issue
+                    .assignee
+                    .as_ref()
+                    .zip(me)
+                    .is_some_and(|(a, me)| is_me(a, me)));
+        if matches && !out.iter().any(|t| t.text == text) {
+            out.push(StatusTodo {
+                status: issue.status.clone(),
+                since: issue.status_since,
+                text: text.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// A status todo that was added to a project.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandledTodo {
+    pub status: String,
+    pub since: u64,
+    pub text: String,
+    /// Unix seconds.
+    pub added_at: u64,
+}
+
+/// Status todos already added (`~/.medusa/jira_todos.json`), so they are
+/// added once per time the issue enters the status, even if the todo is
+/// deleted. Not in `index/`: deleting it would bring back deleted todos.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoState {
+    /// By project id, then issue key.
+    pub handled: BTreeMap<String, BTreeMap<String, Vec<HandledTodo>>>,
+}
+
+impl TodoState {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_atomic(path, serde_json::to_string_pretty(self)?.as_bytes())
+    }
+
+    pub fn is_handled(&self, project: &str, key: &str, todo: &StatusTodo) -> bool {
+        self.handled
+            .get(project)
+            .and_then(|issues| issues.get(key))
+            .is_some_and(|list| {
+                list.iter().any(|h| {
+                    h.since == todo.since
+                        && h.text == todo.text
+                        && h.status.eq_ignore_ascii_case(&todo.status)
+                })
+            })
+    }
+
+    pub fn mark_handled(&mut self, project: &str, key: &str, todo: &StatusTodo, now: u64) {
+        let list = self
+            .handled
+            .entry(project.to_string())
+            .or_default()
+            .entry(key.to_string())
+            .or_default();
+        // Only the latest time in a status matters.
+        list.retain(|h| !h.status.eq_ignore_ascii_case(&todo.status) || h.since >= todo.since);
+        list.push(HandledTodo {
+            status: todo.status.clone(),
+            since: todo.since,
+            text: todo.text.clone(),
+            added_at: now,
+        });
+    }
+
+    /// Forgets the issues no longer linked by the project (`linked` returns
+    /// whether project id and issue key are still linked). Returns whether
+    /// anything changed.
+    pub fn forget_except(&mut self, linked: &dyn Fn(&str, &str) -> bool) -> bool {
+        let before = self.handled.clone();
+        for (project, issues) in &mut self.handled {
+            issues.retain(|key, _| linked(project, key));
+        }
+        self.handled.retain(|_, issues| !issues.is_empty());
+        self.handled != before
+    }
+}
+
 /// The people of an issue as directory entries.
 pub fn people_of(issue: &Issue, today: &str) -> Vec<people::Person> {
     issue
@@ -916,5 +1156,118 @@ mod tests {
             ]
         );
         assert!(project_dates(&[rule("OTHER", "duedate", "")], &issue).is_empty());
+    }
+
+    #[test]
+    fn status_times() {
+        assert_eq!(
+            timestamp("2026-12-20T10:00:00.000+0100"),
+            Some(1_797_757_200)
+        );
+        assert_eq!(timestamp("2026-12-20T09:00:00Z"), Some(1_797_757_200));
+        assert_eq!(timestamp("2026-12-20T10:00:00+0100"), Some(1_797_757_200));
+        assert_eq!(timestamp("yesterday"), None);
+        let histories: Vec<Value> = serde_json::from_str(
+            r#"[
+              {"created":"2026-12-01T10:00:00.000+0000","items":[{"field":"status","toString":"Code Review"}]},
+              {"created":"2026-12-05T10:00:00.000+0000","items":[{"field":"assignee","toString":"Code Review"}]},
+              {"created":"2026-12-03T10:00:00.000+0000","items":[{"field":"status","toString":"In Progress"}]},
+              {"created":"2026-12-04T10:00:00.000+0000","items":[{"field":"status","toString":"code review"}]}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            entered_status(&histories, "Code Review"),
+            timestamp("2026-12-04T10:00:00Z")
+        );
+        assert_eq!(entered_status(&histories, "Done"), None);
+    }
+
+    #[test]
+    fn status_todo_rules() {
+        let rule =
+            |project: &str, status: &str, days: u32, mine: bool, text: &str| JiraStatusTodo {
+                project: project.into(),
+                status: status.into(),
+                days,
+                assigned_to_me: mine,
+                text: text.into(),
+            };
+        let me = User {
+            name: "Me".into(),
+            email: "me@example.com".into(),
+            id: "acc-1".into(),
+        };
+        let day = 86_400;
+        let mut issue = Issue {
+            key: "IMPL-7".into(),
+            status: "Code Review".into(),
+            assignee: Some(User {
+                id: "acc-1".into(),
+                ..Default::default()
+            }),
+            status_since: 10 * day,
+            ..Default::default()
+        };
+        let rules = vec![
+            rule("IMPL", "code review", 5, true, "Finish Code Review"),
+            rule("*", "Code Review", 0, false, "Watch it"),
+            rule("OTHER", "Code Review", 0, false, "Not this"),
+            rule("IMPL", "Done", 0, false, "Not this either"),
+        ];
+        assert!(status_watched(&rules, &issue));
+        let texts = |now: u64, me: Option<&User>, issue: &Issue| -> Vec<String> {
+            status_todos(&rules, issue, me, now)
+                .into_iter()
+                .map(|t| t.text)
+                .collect()
+        };
+        // Not yet 5 days in the status.
+        assert_eq!(texts(14 * day, Some(&me), &issue), vec!["Watch it"]);
+        assert_eq!(
+            texts(15 * day, Some(&me), &issue),
+            vec!["Finish Code Review", "Watch it"]
+        );
+        // Not assigned to me (or unknown who I am).
+        assert_eq!(texts(15 * day, None, &issue), vec!["Watch it"]);
+        issue.assignee = Some(User {
+            email: "ME@example.com".into(),
+            id: "other".into(),
+            ..Default::default()
+        });
+        assert_eq!(texts(15 * day, Some(&me), &issue).len(), 2);
+        issue.assignee = None;
+        assert_eq!(texts(15 * day, Some(&me), &issue), vec!["Watch it"]);
+        // The time in the status is unknown, or the issue could not be read.
+        issue.status_since = 0;
+        assert!(texts(15 * day, Some(&me), &issue).is_empty());
+        issue.status_since = 10 * day;
+        issue.error = "403".into();
+        assert!(texts(15 * day, Some(&me), &issue).is_empty());
+        issue.error.clear();
+        issue.status = "In Progress".into();
+        assert!(!status_watched(&rules, &issue));
+        assert!(texts(15 * day, Some(&me), &issue).is_empty());
+    }
+
+    #[test]
+    fn handled_status_todos() {
+        let mut state = TodoState::default();
+        let todo = |since: u64| StatusTodo {
+            status: "Code Review".into(),
+            since,
+            text: "Finish Code Review".into(),
+        };
+        assert!(!state.is_handled("P", "IMPL-7", &todo(100)));
+        state.mark_handled("P", "IMPL-7", &todo(100), 1);
+        assert!(state.is_handled("P", "IMPL-7", &todo(100)));
+        // Other projects, and entering the status again, get the todo again.
+        assert!(!state.is_handled("Q", "IMPL-7", &todo(100)));
+        assert!(!state.is_handled("P", "IMPL-7", &todo(200)));
+        state.mark_handled("P", "IMPL-7", &todo(200), 2);
+        assert_eq!(state.handled["P"]["IMPL-7"].len(), 1);
+        assert!(!state.forget_except(&|_, _| true));
+        assert!(state.forget_except(&|p, k| p == "P" && k == "OTHER-1"));
+        assert!(state.handled.is_empty());
     }
 }
