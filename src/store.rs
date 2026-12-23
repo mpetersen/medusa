@@ -2081,6 +2081,7 @@ mod tests {
         s.create(new).unwrap();
         let wanted = vec![ProjectDate {
             source: "REL-1".into(),
+            field: "Release Date".into(),
             label: "Release 1".into(),
             date: "2027-03-01".into(),
         }];

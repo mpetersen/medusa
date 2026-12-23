@@ -488,8 +488,10 @@ with several fields):
 Such dates are kept up to date with each refresh of the issue: a changed
 date in JIRA changes the project's date, and the date is removed when the
 field is cleared in JIRA or the link is removed from the project. The label
-is yours to change. Rows without an issue in the `jira` column are never
-touched.
+is yours to change. When date fields are added or removed, the `jira`
+column of existing rows is adjusted (e.g. `REL-12` → `REL-12 Release
+Date`) instead of the date being added again. Rows without an issue in the
+`jira` column are never touched.
 
 **Todos from JIRA status changes:** for each JIRA link to an issue of a
 JIRA project with a configured status todo, the todo is added to the link

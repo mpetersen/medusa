@@ -548,6 +548,10 @@ pub struct ProjectDate {
     /// the issue key, followed by the field's name if several date fields
     /// apply to the issue.
     pub source: String,
+    /// The name of the field the date is taken from (its id if it has no
+    /// name); used to recognize the date when its `source` changes (see
+    /// [`crate::dates::sync_jira`]).
+    pub field: String,
     pub label: String,
     /// `YYYY-MM-DD`, empty if the field has no value in JIRA.
     pub date: String,
@@ -566,7 +570,11 @@ pub fn project_dates(rules: &[JiraDateField], issue: &Issue) -> Vec<ProjectDate>
         })
         .filter_map(|r| Some((r, issue.dates.iter().find(|f| is_field(&r.field, f))?)))
         .collect();
-    let several = matching.len() > 1;
+    // Several rules for the same field (e.g. `REL` and `*`) are one date.
+    let mut fields: Vec<&str> = matching.iter().map(|(_, f)| f.id.as_str()).collect();
+    fields.sort_unstable();
+    fields.dedup();
+    let several = fields.len() > 1;
     let mut out: Vec<ProjectDate> = Vec::new();
     for (rule, field) in matching {
         let name = if field.name.is_empty() {
@@ -600,6 +608,7 @@ pub fn project_dates(rules: &[JiraDateField], issue: &Issue) -> Vec<ProjectDate>
         };
         out.push(ProjectDate {
             source,
+            field: name.clone(),
             label,
             date: field.date.clone(),
         });
@@ -1162,6 +1171,7 @@ mod tests {
             project_dates(&rules, &issue),
             vec![ProjectDate {
                 source: "REL-12".into(),
+                field: "Release Date".into(),
                 label: "Release 3.2".into(),
                 date: "2027-03-01".into(),
             }]
@@ -1198,6 +1208,16 @@ mod tests {
             ]
         );
         assert!(project_dates(&[rule("OTHER", "duedate", "")], &issue).is_empty());
+        // Two rules for the same field are one date.
+        let rules = vec![
+            rule("REL", "Release Date", ""),
+            rule("*", "customfield_10050", ""),
+        ];
+        let sources: Vec<_> = project_dates(&rules, &issue)
+            .into_iter()
+            .map(|d| d.source)
+            .collect();
+        assert_eq!(sources, vec!["REL-12"]);
     }
 
     #[test]

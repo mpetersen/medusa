@@ -55,12 +55,16 @@ impl DateEntry {
 /// when their field has no value anymore or `forget` says so for their
 /// source (e.g. the issue is no longer linked). Returns true if anything
 /// changed; the dates stay chronological.
+///
+/// The source of a date changes when the number of date fields that apply
+/// to its issue changes (`REL-12` ↔ `REL-12 Release Date`): such dates are
+/// given the new source (see [`update_sources`]), so they are not added twice.
 pub fn sync_jira(
     dates: &mut Vec<DateEntry>,
     wanted: &[crate::jira::ProjectDate],
     forget: &dyn Fn(&str) -> bool,
 ) -> bool {
-    let mut changed = false;
+    let mut changed = update_sources(dates, wanted);
     dates.retain_mut(|d| {
         let source = d.jira().to_string();
         if source.is_empty() {
@@ -105,6 +109,73 @@ pub fn sync_jira(
     }
     if changed {
         dates.sort_by(|a, b| a.date.cmp(&b.date));
+    }
+    changed
+}
+
+/// The issue key of a source (`REL-12` of `REL-12 Release Date`) and the
+/// field name after it (may be empty).
+fn split_source(source: &str) -> (&str, &str) {
+    let source = source.trim();
+    match source.split_once(char::is_whitespace) {
+        Some((key, field)) => (key, field.trim()),
+        None => (source, ""),
+    }
+}
+
+/// Dates from JIRA whose source is not wanted, but whose issue provides
+/// dates (it was fetched): if the issue provides the same date under a
+/// source that another date already has, the date is a duplicate and is
+/// removed. Otherwise it gets the source of the same field (`REL-12
+/// Release Date` → `REL-12`), or, for a source without a field (`REL-12`),
+/// of a date no other date has yet (preferably one with the same date). The
+/// label is kept. Returns true if anything changed.
+fn update_sources(dates: &mut Vec<DateEntry>, wanted: &[crate::jira::ProjectDate]) -> bool {
+    let has = |dates: &[DateEntry], source: &str| {
+        dates.iter().any(|d| d.jira().eq_ignore_ascii_case(source))
+    };
+    let mut changed = false;
+    let mut i = 0;
+    while i < dates.len() {
+        let source = dates[i].jira().to_string();
+        if source.is_empty()
+            || wanted
+                .iter()
+                .any(|w| w.source.eq_ignore_ascii_case(&source))
+        {
+            i += 1;
+            continue;
+        }
+        let (key, field) = split_source(&source);
+        let same_issue: Vec<&crate::jira::ProjectDate> = wanted
+            .iter()
+            .filter(|w| split_source(&w.source).0.eq_ignore_ascii_case(key))
+            .collect();
+        let duplicate = same_issue
+            .iter()
+            .any(|w| !w.date.is_empty() && w.date == dates[i].date && has(dates, &w.source));
+        if duplicate {
+            dates.remove(i);
+            changed = true;
+            continue;
+        }
+        let free: Vec<&crate::jira::ProjectDate> = same_issue
+            .into_iter()
+            .filter(|w| !has(dates, &w.source))
+            .collect();
+        let target = if field.is_empty() {
+            free.iter()
+                .find(|w| w.date == dates[i].date)
+                .or_else(|| free.first())
+        } else {
+            free.iter()
+                .find(|w| w.field.trim().eq_ignore_ascii_case(field))
+        };
+        if let Some(w) = target {
+            dates[i].set_jira(&w.source);
+            changed = true;
+        }
+        i += 1;
     }
     changed
 }
@@ -237,6 +308,7 @@ mod tests {
         ];
         let wanted = |source: &str, label: &str, date: &str| ProjectDate {
             source: source.into(),
+            field: String::new(),
             label: label.into(),
             date: date.into(),
         };
@@ -268,6 +340,82 @@ mod tests {
         assert!(
             rendered.contains("| testing | 2027-01-15 | |\n"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn jira_sources_change_without_duplicates() {
+        use crate::jira::ProjectDate;
+        let entry = |label: &str, date: &str, jira: &str| DateEntry {
+            label: label.into(),
+            date: date.into(),
+            extra: vec![("jira".into(), jira.into())],
+        };
+        let wanted = |source: &str, field: &str, date: &str| ProjectDate {
+            source: source.into(),
+            field: field.into(),
+            label: format!("Release ({field})"),
+            date: date.into(),
+        };
+        let rows = |dates: &[DateEntry]| -> Vec<(String, String, String)> {
+            dates
+                .iter()
+                .map(|d| (d.label.clone(), d.date.clone(), d.jira().to_string()))
+                .collect()
+        };
+        let row = |label: &str, date: &str, jira: &str| {
+            (label.to_string(), date.to_string(), jira.to_string())
+        };
+        // A second date field applies to the issue: the date keeps its label.
+        let mut dates = vec![entry("production", "2027-03-01", "REL-12")];
+        let both = vec![
+            wanted("REL-12 Release Date", "Release Date", "2027-03-01"),
+            wanted("REL-12 Due date", "Due date", "2027-02-01"),
+        ];
+        assert!(sync_jira(&mut dates, &both, &|_| false));
+        assert_eq!(
+            rows(&dates),
+            vec![
+                row("Release (Due date)", "2027-02-01", "REL-12 Due date"),
+                row("production", "2027-03-01", "REL-12 Release Date"),
+            ]
+        );
+        assert!(!sync_jira(&mut dates, &both, &|_| false));
+        // And back to one field.
+        let one = vec![wanted("REL-12", "Release Date", "2027-03-05")];
+        assert!(sync_jira(&mut dates, &one, &|_| false));
+        assert_eq!(
+            rows(&dates),
+            vec![
+                // Its field no longer applies: nothing is decided for it.
+                row("Release (Due date)", "2027-02-01", "REL-12 Due date"),
+                row("production", "2027-03-05", "REL-12"),
+            ]
+        );
+        assert!(!sync_jira(&mut dates, &one, &|_| false));
+
+        // Duplicates written by earlier versions are removed.
+        let mut dates = vec![
+            entry("production", "2027-03-01", "REL-12"),
+            entry(
+                "Release (Release Date)",
+                "2027-03-01",
+                "REL-12 Release Date",
+            ),
+            entry("Other", "2027-03-01", "REL-13"),
+        ];
+        assert!(sync_jira(&mut dates, &both, &|_| false));
+        assert_eq!(
+            rows(&dates),
+            vec![
+                row("Release (Due date)", "2027-02-01", "REL-12 Due date"),
+                row(
+                    "Release (Release Date)",
+                    "2027-03-01",
+                    "REL-12 Release Date"
+                ),
+                row("Other", "2027-03-01", "REL-13"),
+            ]
         );
     }
 }
