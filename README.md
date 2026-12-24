@@ -579,11 +579,15 @@ For these links:
   `eyes`) become **todos of the link**: `Author: message [↗](link to the
   message)`, with the first message of the thread as a note (in the file).
   Threads: all messages are checked. Conversations: new messages since the
-  last check, including replies in threads with new activity; the first
-  check looks back 7 days. Your todo reactions are found on messages of any
-  age (via the list of your reactions; needs `reactions:read`). If your
-  reactions cannot be read, the link says why; the tooltip of "monitored"
-  shows the last check and how many of your todo reactions it found.
+  last check, including replies in threads with new activity. Your todo
+  reactions are found on messages of any age (via the list of your
+  reactions; needs `reactions:read`). The first check of a monitored link
+  (threads, too) makes todos only of messages as recent as mention todos are
+  shown (`hide_mentions_after_days`, 14 by default; 0: all): older mentions,
+  and reactions you added before, are skipped (remove the reaction and add
+  it again to get a todo). If your reactions cannot be read, the link says
+  why; the tooltip of "monitored" shows the last check and how many of your
+  todo reactions it found.
 - Each such todo carries the message id (`slack: 1700000123.000200`); its
   `created` date is the date of the Slack message (UTC). A message becomes a
   todo only once, even if you delete the todo (remembered per link in
@@ -882,7 +886,7 @@ text = "Finish Code Review"
 token_env = ""            # optional, comma-separated variables; otherwise ~/.medusa/secrets/slack_tokens
 poll_minutes = 240
 todo_reactions = ["eyes"]
-hide_mentions_after_days = 14   # hide todos from older @-mentions (0: never)
+hide_mentions_after_days = 14   # hide todos from older @-mentions (0: never); also how far the first check of a link looks back
 
 [todos]
 hide_done_after_days = 14       # hide done todos after this many days (0: never)

@@ -4324,7 +4324,7 @@ async function viewSettings() {
         {},
         "Hide mention todos after (days)",
         hideMentions,
-        h("small", {}, "Todos from @-mentions are hidden when their message is older (0: never). Reaction todos are not hidden. Hidden todos stay in the file; “Show older todos” shows them."),
+        h("small", {}, "Todos from @-mentions are hidden when their message is older (0: never). Reaction todos are not hidden. Hidden todos stay in the file; “Show older todos” shows them. The first check of a newly monitored link also only makes todos of messages this recent (0: of all)."),
       ),
       h("div", { class: "actions" }, h("button", { type: "button", class: "button", onclick: loadSlackWorkspaces }, "Check tokens again")),
     ),

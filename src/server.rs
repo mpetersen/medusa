@@ -1700,25 +1700,27 @@ async fn refresh_threads(
     let home = state.home.clone();
     // Monitored links are checked for todos; conversations from where the
     // last check ended.
-    let jobs: Vec<(String, bool, String)> = {
+    let jobs: Vec<(String, bool, String, bool)> = {
         let slack_state = state.slack_state.read().await;
         targets
             .iter()
             .map(|(url, projects)| {
-                let checked = slack_state
-                    .threads
-                    .get(url)
-                    .map(|t| t.checked_until.clone())
-                    .unwrap_or_default();
-                (url.clone(), !projects.is_empty(), checked)
+                let old = slack_state.threads.get(url);
+                let checked = old.map(|t| t.checked_until.clone()).unwrap_or_default();
+                (
+                    url.clone(),
+                    !projects.is_empty(),
+                    checked,
+                    first_slack_check(&slack_state, url),
+                )
             })
             .collect()
     };
     let fetched = tokio::task::spawn_blocking(move || {
         let (workspaces, problems) = slack::connect(&home, &config);
-        let now = now_secs();
+        let since = slack_lookback_start(&config, now_secs());
         jobs.into_iter()
-            .map(|(url, monitor, checked)| {
+            .map(|(url, monitor, checked, first)| {
                 let result = if workspaces.is_empty() && !problems.is_empty() {
                     Err(anyhow::anyhow!("{}", problems.join("; ")))
                 } else {
@@ -1728,7 +1730,8 @@ async fn refresh_threads(
                         &config.todo_reactions,
                         monitor,
                         &checked,
-                        now,
+                        first,
+                        since,
                     )
                 };
                 (url, result)
@@ -1796,6 +1799,31 @@ async fn refresh_threads(
     Ok((threads, added_total, found_total))
 }
 
+/// How far back the first check of a monitored Slack link looks for todos
+/// (Unix seconds; 0: no limit): as far as todos from mentions are shown
+/// (Settings → Slack, "hide mention todos after … days").
+fn slack_lookback_start(config: &crate::config::SlackConfig, now: u64) -> u64 {
+    match config.hide_mentions_after_days {
+        0 => 0,
+        days => now.saturating_sub(u64::from(days) * 86_400),
+    }
+}
+
+/// Whether the next monitored check of a Slack link is its first one: it
+/// was not monitored at its last check, and (from versions before
+/// `monitored` was recorded) no conversation check ended anywhere and no
+/// todo came from it.
+fn first_slack_check(slack_state: &slack::State, url: &str) -> bool {
+    let old = slack_state.threads.get(url);
+    let monitored_before = old.is_some_and(|t| t.monitored)
+        || (old.is_some_and(|t| t.fetched_at > 0 && !t.checked_until.is_empty()))
+        || slack_state
+            .handled_by_link
+            .get(url)
+            .is_some_and(|h| !h.is_empty());
+    !monitored_before
+}
+
 /// Adds todos for Slack messages that were not handled yet to the link in
 /// the given projects, and marks them handled. Also fixes the created dates
 /// of the link's existing Slack todos. Callers hold the write lock. Returns
@@ -1809,7 +1837,9 @@ fn apply_slack_todos(
 ) -> usize {
     let messages = &fetched.todo_messages;
     // A reaction removed since the last check: reacting again makes a new todo.
-    if fetched.reactions_readable {
+    // Only known if all your reactions could be read: a reaction that is
+    // merely missing from the list would make its todo come back.
+    if fetched.reactions_complete {
         slack_state.forget_removed_reactions(url, &fetched.reacted);
     }
     let today = today();
@@ -1851,10 +1881,17 @@ fn apply_slack_todos(
         }
     }
     let added_at = now_millis();
-    for m in new {
-        slack_state.mark_handled(url, &m.ts, added_at);
-        if fetched.reacted.contains(&m.ts) {
-            slack_state.mark_reacted(url, &m.ts);
+    let too_old = fetched
+        .too_old
+        .iter()
+        .filter(|ts| !slack_state.is_handled(url, ts))
+        .cloned()
+        .collect::<Vec<_>>();
+    for ts in new.iter().map(|m| &m.ts).chain(&too_old) {
+        slack_state.mark_handled(url, ts, added_at);
+        // Removing the reaction and adding it again makes a todo.
+        if fetched.reacted.contains(ts) {
+            slack_state.mark_reacted(url, ts);
         }
     }
     added
@@ -2601,6 +2638,102 @@ pub fn ensure_port_free(port: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slack_first_checks_and_old_reactions() {
+        let url = "https://acme.slack.com/archives/C1";
+        // The first check looks back as far as mention todos are shown.
+        let mut config = crate::config::SlackConfig::default();
+        assert_eq!(slack_lookback_start(&config, 100 * 86_400), 86 * 86_400);
+        config.hide_mentions_after_days = 0;
+        assert_eq!(slack_lookback_start(&config, 100 * 86_400), 0);
+
+        let mut slack_state = slack::State::default();
+        assert!(first_slack_check(&slack_state, url));
+        slack_state.threads.insert(
+            url.into(),
+            slack::Thread {
+                fetched_at: 1,
+                ..Default::default()
+            },
+        );
+        // Fetched, but not monitored.
+        assert!(first_slack_check(&slack_state, url));
+        slack_state.threads.get_mut(url).unwrap().monitored = true;
+        assert!(!first_slack_check(&slack_state, url));
+        // Earlier versions: a conversation check ended, or todos were added.
+        let mut old = slack::State::default();
+        old.threads.insert(
+            url.into(),
+            slack::Thread {
+                fetched_at: 1,
+                checked_until: "1.1".into(),
+                ..Default::default()
+            },
+        );
+        assert!(!first_slack_check(&old, url));
+        let mut old = slack::State::default();
+        old.mark_handled(url, "1.1", 1);
+        assert!(!first_slack_check(&old, url));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf(), Vec::new(), "_Archive".into());
+        store
+            .create(crate::store::ProjectInput {
+                title: "X".into(),
+                links: vec![crate::store::LinkDto {
+                    url: url.into(),
+                    kind: "slack".into(),
+                    monitor: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let message = |ts: &str| slack::TodoMessage {
+            ts: ts.into(),
+            text: format!("message {ts}"),
+            permalink: format!("{url}/p{ts}"),
+            context: String::new(),
+        };
+        let fetched =
+            |todos: Vec<slack::TodoMessage>, reacted: &[&str], complete: bool| slack::Fetched {
+                thread: Default::default(),
+                todo_messages: todos,
+                people: Vec::new(),
+                reacted: reacted.iter().map(|s| s.to_string()).collect(),
+                reactions_complete: complete,
+                too_old: vec!["1.1".into()],
+            };
+        let mut slack_state = slack::State::default();
+        let projects = vec!["X".to_string()];
+        // First check: the old reaction is handled without a todo.
+        let first = fetched(vec![message("9.1")], &["1.1", "9.1"], true);
+        assert_eq!(
+            apply_slack_todos(&mut slack_state, &store, url, &projects, &first),
+            1
+        );
+        assert!(slack_state.is_handled(url, "1.1"));
+        let todos = &store.load("X").unwrap().links[0].todos;
+        assert_eq!(todos.len(), 1);
+        // Reactions missing from an incomplete list are not forgotten (their
+        // todos would come back).
+        let later = fetched(vec![message("9.1")], &[], false);
+        assert_eq!(
+            apply_slack_todos(&mut slack_state, &store, url, &projects, &later),
+            0
+        );
+        assert!(slack_state.is_handled(url, "1.1"));
+        assert!(slack_state.is_handled(url, "9.1"));
+        // From a complete list they are: the reactions were removed.
+        let later = slack::Fetched {
+            too_old: Vec::new(),
+            ..fetched(Vec::new(), &[], true)
+        };
+        apply_slack_todos(&mut slack_state, &store, url, &projects, &later);
+        assert!(!slack_state.is_handled(url, "1.1"));
+        assert!(!slack_state.is_handled(url, "9.1"));
+    }
 
     #[test]
     fn kinds_of_configured_servers() {

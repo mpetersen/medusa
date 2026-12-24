@@ -50,7 +50,6 @@ pub const OPTIONAL_SCOPES: &[&str] = &[
 ];
 
 /// How far back the first check of a monitored conversation looks.
-const FIRST_LOOKBACK_SECS: u64 = 7 * 24 * 3600;
 /// Threads with new replies looked into per check of a conversation.
 const MAX_THREADS_PER_CHECK: usize = 20;
 
@@ -90,6 +89,9 @@ pub struct Thread {
     /// Monitored links, last check: messages here carrying one of your todo
     /// reactions, as reported by Slack's list of your reactions.
     pub reaction_matches: u32,
+    /// Whether the last successful check was a monitored one (else the next
+    /// monitored check is a first one, see [`fetch`]).
+    pub monitored: bool,
 }
 
 /// State of the Slack integration (`~/.medusa/slack.json`).
@@ -433,6 +435,17 @@ impl Identity {
     }
 }
 
+/// Items of `reactions.list`, like
+/// `{"type": "message", "channel": "C…", "message": {…}}`.
+#[derive(Debug, Default)]
+struct Reactions {
+    items: Vec<Value>,
+    /// Whether these are all of your reactions (not cut off after the last
+    /// page read, no page or workspace failed): only then does a missing
+    /// message mean that its reaction was removed.
+    complete: bool,
+}
+
 pub struct Client {
     agent: ureq::Agent,
     auth: String,
@@ -440,7 +453,7 @@ pub struct Client {
     users: std::cell::RefCell<HashMap<String, User>>,
     /// Messages I reacted to (`reactions.list`, fetched once per client),
     /// or why they could not be read.
-    my_reactions: std::cell::OnceCell<Result<Vec<Value>, String>>,
+    my_reactions: std::cell::OnceCell<Result<Reactions, String>>,
     /// The workspace, for the log (set once known).
     label: std::cell::RefCell<String>,
 }
@@ -666,37 +679,43 @@ impl Client {
     }
 
     /// The messages I reacted to, most recent reactions first (up to 300;
-    /// needs `reactions:read`). Items look like
-    /// `{"type": "message", "channel": "C…", "message": {…}}`.
-    fn my_reactions(&self) -> Result<&[Value], String> {
+    /// needs `reactions:read`).
+    fn my_reactions(&self) -> Result<&Reactions, String> {
         self.my_reactions
             .get_or_init(|| self.load_reactions(3))
-            .as_deref()
+            .as_ref()
             .map_err(Clone::clone)
     }
 
-    fn load_reactions(&self, pages: usize) -> Result<Vec<Value>, String> {
+    fn load_reactions(&self, pages: usize) -> Result<Reactions, String> {
         {
             match self.reactions_in(None, pages) {
-                Ok(items) => Ok(items),
+                Ok(found) => Ok(found),
                 // Enterprise Grid organization tokens need the workspace:
                 // read the reactions in each workspace of the organization.
                 Err(e) if format!("{e:#}").contains("missing_argument") => {
                     let teams = self.teams().map_err(|e| {
                         format!("{e:#} (listing the workspaces of the organization token)")
                     })?;
-                    let mut items = Vec::new();
+                    let mut all = Reactions {
+                        items: Vec::new(),
+                        complete: teams.len() <= 20,
+                    };
                     let mut errors = Vec::new();
                     for team in teams.iter().take(20) {
                         match self.reactions_in(Some(team), pages) {
-                            Ok(found) => items.extend(found),
+                            Ok(found) => {
+                                all.items.extend(found.items);
+                                all.complete &= found.complete;
+                            }
                             Err(e) => errors.push(format!("{team}: {e:#}")),
                         }
                     }
-                    if items.is_empty() && !errors.is_empty() {
+                    if all.items.is_empty() && !errors.is_empty() {
                         return Err(errors.join("; "));
                     }
-                    Ok(items)
+                    all.complete &= errors.is_empty();
+                    Ok(all)
                 }
                 Err(e) => Err(format!("{e:#}")),
             }
@@ -704,9 +723,10 @@ impl Client {
     }
 
     /// `reactions.list` (100 items per page), optionally for one workspace.
-    fn reactions_in(&self, team: Option<&str>, pages: usize) -> Result<Vec<Value>> {
+    fn reactions_in(&self, team: Option<&str>, pages: usize) -> Result<Reactions> {
         let mut items = Vec::new();
         let mut cursor = String::new();
+        let mut complete = false;
         for page in 0..pages {
             let mut params = vec![("full", "true"), ("limit", "100")];
             if let Some(team) = team {
@@ -724,10 +744,11 @@ impl Client {
             items.extend(v["items"].as_array().cloned().unwrap_or_default());
             cursor = text(&v["response_metadata"], "next_cursor");
             if cursor.is_empty() {
+                complete = true;
                 break;
             }
         }
-        Ok(items)
+        Ok(Reactions { items, complete })
     }
 
     /// The workspaces (team ids) an organization token covers.
@@ -929,8 +950,13 @@ pub struct Fetched {
     pub people: Vec<User>,
     /// Messages in the link that carry one of your todo reactions now.
     pub reacted: Vec<String>,
-    /// Whether your reactions could be read (else `reacted` is incomplete).
-    pub reactions_readable: bool,
+    /// Whether `reacted` has all of them (else a message missing there may
+    /// still carry its reaction).
+    pub reactions_complete: bool,
+    /// First check: messages that would be todos but are older than the
+    /// first check looks back (`since`, see [`fetch`]); they are marked
+    /// handled without a todo.
+    pub too_old: Vec<String>,
 }
 
 /// Whether one of my todo reactions is on a message.
@@ -975,6 +1001,9 @@ struct Walk<'a> {
     todos: Vec<TodoMessage>,
     /// Messages with one of my todo reactions.
     reacted: Vec<String>,
+    /// Messages before this (Unix seconds) do not become todos (first check).
+    not_before: u64,
+    too_old: Vec<String>,
     last_activity: u64,
 }
 
@@ -1001,7 +1030,12 @@ impl Walk<'_> {
         if !self.monitor
             || !wants_todo(m, &self.ws.me.user_id, self.reactions)
             || self.todos.iter().any(|t| t.ts == ts)
+            || self.too_old.iter().any(|t| t == ts)
         {
+            return;
+        }
+        if ts_secs(ts) < self.not_before {
+            self.too_old.push(ts.to_string());
             return;
         }
         let body = plain_text(
@@ -1090,7 +1124,8 @@ fn fetch_with(
     reactions: &[String],
     monitor: bool,
     checked_until: &str,
-    now: u64,
+    first_check: bool,
+    since: u64,
 ) -> Result<Fetched> {
     let mut walk = Walk {
         ws,
@@ -1099,6 +1134,8 @@ fn fetch_with(
         people: Vec::new(),
         todos: Vec::new(),
         reacted: Vec::new(),
+        not_before: if first_check { since } else { 0 },
+        too_old: Vec::new(),
         last_activity: 0,
     };
     let mut thread = Thread {
@@ -1136,9 +1173,9 @@ fn fetch_with(
                 walk.person(&member);
             }
             if monitor {
-                // New messages since the last check (first check: last week).
+                // New messages since the last check (first check: since `since`).
                 let oldest = if checked_until.is_empty() {
-                    format!("{}.000000", now.saturating_sub(FIRST_LOOKBACK_SECS))
+                    format!("{since}.000000")
                 } else {
                     checked_until.to_string()
                 };
@@ -1214,13 +1251,16 @@ fn fetch_with(
     }
     // Todo reactions can be added to messages of any age, which the checks
     // above (new messages only, for conversations) miss.
-    let mut reactions_readable = true;
+    // A thread's messages were all read above, with their reactions.
+    let mut reactions_complete = r.thread_ts.is_some();
     if monitor {
-        let items = match ws.client.my_reactions() {
-            Ok(items) => items,
+        let items: &[Value] = match ws.client.my_reactions() {
+            Ok(found) => {
+                reactions_complete |= found.complete;
+                &found.items
+            }
             Err(e) => {
                 thread.reactions_error = e;
-                reactions_readable = false;
                 &[]
             }
         };
@@ -1248,12 +1288,14 @@ fn fetch_with(
         }
     }
     thread.last_activity = walk.last_activity;
+    thread.monitored = monitor;
     Ok(Fetched {
         thread,
         todo_messages: walk.todos,
         people: walk.people,
         reacted: walk.reacted,
-        reactions_readable,
+        reactions_complete,
+        too_old: walk.too_old,
     })
 }
 
@@ -1281,14 +1323,18 @@ fn reaction_in_link(item: &Value, r: &LinkRef) -> bool {
 /// Fetches a link: with the token of its workspace, else (e.g. Enterprise
 /// Grid links on other hosts) with the other tokens. `monitor`: also find
 /// the messages that should become todos (conversations: new since
-/// `checked_until`).
+/// `checked_until`). `first_check`: the link was not monitored before, so
+/// only messages since `since` (Unix seconds, 0: all) become todos (not e.g.
+/// every message you reacted to long ago, or every mention in an old
+/// thread); the first check of a conversation reads its messages since then.
 pub fn fetch(
     workspaces: &[Workspace],
     url: &str,
     reactions: &[String],
     monitor: bool,
     checked_until: &str,
-    now: u64,
+    first_check: bool,
+    since: u64,
 ) -> Result<Fetched> {
     let r = link_ref(url)
         .ok_or_else(|| anyhow!("this is not a link to a Slack conversation or message"))?;
@@ -1299,7 +1345,15 @@ pub fn fetch(
         workspaces.iter().partition(|ws| ws.me.matches(&r));
     let mut first_error = None;
     for ws in matching.iter().chain(&others) {
-        match fetch_with(ws, &r, reactions, monitor, checked_until, now) {
+        match fetch_with(
+            ws,
+            &r,
+            reactions,
+            monitor,
+            checked_until,
+            first_check,
+            since,
+        ) {
             Ok(fetched) => return Ok(fetched),
             Err(e) => {
                 first_error.get_or_insert(e);
