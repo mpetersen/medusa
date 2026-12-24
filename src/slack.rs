@@ -1227,16 +1227,14 @@ fn fetch_with(
         for item in items {
             let m = &item["message"];
             let ts = m["ts"].as_str().unwrap_or_default();
-            if !reaction_in_link(item, r) {
+            // The list has all your reactions: only todo reactions count
+            // (else e.g. a 👍 on an old message mentioning you made a todo).
+            if !todo_reaction_in_link(item, r, &ws.me.user_id, reactions) {
                 continue;
             }
-            if wants_todo(m, &ws.me.user_id, reactions) {
-                thread.reaction_matches += 1;
-            }
+            thread.reaction_matches += 1;
             if walk.todos.iter().any(|t| t.ts == ts) {
-                if has_my_reaction(m, &ws.me.user_id, reactions)
-                    && !walk.reacted.iter().any(|r| r == ts)
-                {
+                if !walk.reacted.iter().any(|r| r == ts) {
                     walk.reacted.push(ts.to_string());
                 }
                 continue;
@@ -1257,6 +1255,12 @@ fn fetch_with(
         reacted: walk.reacted,
         reactions_readable,
     })
+}
+
+/// Whether an item of `reactions.list` is a message of the linked
+/// conversation or thread that carries one of my todo reactions.
+fn todo_reaction_in_link(item: &Value, r: &LinkRef, me: &str, reactions: &[String]) -> bool {
+    reaction_in_link(item, r) && has_my_reaction(&item["message"], me, reactions)
 }
 
 /// Whether an item of `reactions.list` is a message of the linked
@@ -1616,6 +1620,43 @@ mod tests {
         state.forget_removed_reactions(url, &[]);
         assert!(!state.is_handled(url, "1.1"));
         assert!(state.is_handled(url, "2.2"));
+    }
+
+    #[test]
+    fn only_todo_reactions_from_the_reaction_list() {
+        let me = "UME";
+        let reactions = vec!["eyes".to_string()];
+        let r = link_ref("https://acme.slack.com/archives/C1").unwrap();
+        let item = |json: &str| serde_json::from_str::<Value>(json).unwrap();
+        // 👍 on a message that mentions me: not a todo reaction.
+        assert!(!todo_reaction_in_link(
+            &item(
+                r#"{"type":"message","channel":"C1","message":{"ts":"1.1","user":"U1","text":"<@UME> done?",
+                "reactions":[{"name":"+1","users":["UME"]},{"name":"eyes","users":["U2"]}]}}"#
+            ),
+            &r,
+            me,
+            &reactions
+        ));
+        assert!(todo_reaction_in_link(
+            &item(
+                r#"{"type":"message","channel":"C1","message":{"ts":"1.2","user":"U1","text":"plan",
+                "reactions":[{"name":"eyes","users":["UME"]}]}}"#
+            ),
+            &r,
+            me,
+            &reactions
+        ));
+        // Other conversations are not part of the link.
+        assert!(!todo_reaction_in_link(
+            &item(
+                r#"{"type":"message","channel":"C2","message":{"ts":"1.3","user":"U1","text":"plan",
+                "reactions":[{"name":"eyes","users":["UME"]}]}}"#
+            ),
+            &r,
+            me,
+            &reactions
+        ));
     }
 
     #[test]
