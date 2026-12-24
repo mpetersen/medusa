@@ -498,7 +498,7 @@ a.item-sub:hover { color: var(--accent-text); }
 .form label { display: block; font-weight: 600; font-size: var(--fs-body); }
 .form .panel label + label { margin-top: 1rem; }
 .form label input, .form label select, .form label textarea { margin-top: 0.35rem; font-weight: normal; }
-.form label small { display: block; font-weight: normal; color: var(--muted); margin-top: 0.3rem; font-size: var(--fs-small); }
+.form label small, .form small.hint { display: block; font-weight: normal; color: var(--muted); margin-top: 0.3rem; font-size: var(--fs-small); }
 .form label.checkbox { display: flex; align-items: flex-start; gap: 0.5rem; font-weight: 500; margin-top: 1rem; }
 .form label.checkbox input { margin-top: 0.25rem; }
 .actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
@@ -618,7 +618,7 @@ a.item-sub:hover { color: var(--accent-text); }
 @media (prefers-reduced-motion: reduce) { .icon-button.refresh.spinning { animation: none; color: var(--accent-text); } }
 .link-button.inline { padding: 0; font-size: inherit; }
 
-/* --- People suggestions ----------------------------------------------------------- */
+/* --- Suggestions (people, groups, date labels) --------------------------------- */
 
 .suggestions {
   list-style: none; margin: -0.2rem 0 0; padding: 0.25rem; border: 1px solid var(--border);

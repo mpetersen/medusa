@@ -666,6 +666,107 @@ function groupNames(scan) {
   return [...set].sort((a, b) => a.localeCompare(b));
 }
 
+/**
+ * A list of suggestions below text inputs (used instead of a `<datalist>`,
+ * whose popup cannot be styled). `find(input)` gives the matches for the
+ * input's text (may be a promise), `render(match)` the content of an entry,
+ * `take(match, input)` uses a chosen one. While typing (or on ↓), the list
+ * shows; ↑/↓ choose, Enter or a click takes a suggestion, Esc closes the
+ * list. Returns the list element (to be placed below the inputs).
+ */
+function suggestionList(inputs, { find, render, take }) {
+  const list = h("ul", { class: "suggestions hidden", role: "listbox" });
+  let matches = [];
+  let active = -1;
+
+  const close = () => {
+    matches = [];
+    active = -1;
+    list.classList.add("hidden");
+    list.replaceChildren();
+  };
+  const choose = (match, input) => {
+    close();
+    take(match, input);
+  };
+  const show = (input) => {
+    list.replaceChildren(
+      ...matches.map((m, i) =>
+        h(
+          "li",
+          {
+            class: i === active ? "active" : "",
+            role: "option",
+            onmousedown: (e) => e.preventDefault(), // keep the focus in the input
+            onclick: () => choose(m, input),
+          },
+          ...[render(m)].flat(),
+        ),
+      ),
+    );
+    list.classList.toggle("hidden", !matches.length);
+  };
+  const update = async (input) => {
+    const q = input.value;
+    const found = await find(input);
+    if (input.value !== q) return; // typed on meanwhile
+    matches = found;
+    active = matches.length ? 0 : -1;
+    show(input);
+  };
+  for (const input of inputs) {
+    input.setAttribute("autocomplete", "off");
+    input.addEventListener("input", () => update(input));
+    input.addEventListener("keydown", (e) => {
+      if (!matches.length) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          update(input);
+        }
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        active = (active + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length;
+        show(input);
+      } else if (e.key === "Enter" && active >= 0) {
+        e.preventDefault();
+        e.stopPropagation(); // do not save or submit yet
+        choose(matches[active], input);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation(); // close the list, not the editor or dialog
+        close();
+      }
+    });
+    input.addEventListener("blur", () => setTimeout(close, 150));
+  }
+  return list;
+}
+
+/**
+ * Suggestions of words (e.g. groups) for a text input: those containing the
+ * typed text, the ones starting with it first; not the text itself.
+ * `options` is a list or a promise of one.
+ */
+function wordSuggestions(input, options, limit = 8) {
+  return suggestionList([input], {
+    find: async () => {
+      const q = input.value.trim().toLowerCase();
+      const all = (await Promise.resolve(options).catch(() => [])) || [];
+      const hits = all.filter((o) => o.toLowerCase().includes(q) && o.toLowerCase() !== q);
+      const starts = (o) => (o.toLowerCase().startsWith(q) ? 0 : 1);
+      return hits.sort((a, b) => starts(a) - starts(b)).slice(0, limit);
+    },
+    render: (o) => h("span", { class: "suggestion-name" }, o),
+    take: (o) => {
+      input.value = o;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.focus();
+    },
+  });
+}
+
 const app = () => document.getElementById("app");
 
 function setView(nav, ...nodes) {
@@ -953,7 +1054,8 @@ async function openNewProject(group = "") {
   if (!state.status?.configured) return;
   const scan = state.scan || (await loadScan().catch(() => ({ groups: [], projects: [] })));
   const title = h("input", { type: "text", required: true, placeholder: "What are you working on?" });
-  const groupInput = h("input", { type: "text", value: group, list: "new-project-groups", placeholder: "No group" });
+  const groupInput = h("input", { type: "text", value: group, placeholder: "No group" });
+  const groupSuggestions = wordSuggestions(groupInput, groupNames(scan));
   // Toasts render below the modal dialog, so errors are shown inside it.
   const error = h("p", { class: "notice error small hidden", role: "alert" });
   const dialog = h(
@@ -980,13 +1082,12 @@ async function openNewProject(group = "") {
       error,
       h("label", {}, "Title", title),
       h(
-        "label",
+        "div",
         {},
-        "Group",
-        groupInput,
-        h("small", {}, "Optional. Use / for nesting, e.g. Platform/Identity."),
+        h("label", {}, "Group", groupInput),
+        groupSuggestions,
+        h("small", { class: "hint" }, "Optional. Use / for nesting, e.g. Platform/Identity."),
       ),
-      h("datalist", { id: "new-project-groups" }, groupNames(scan).map((g) => h("option", { value: g }))),
       h("p", { class: "muted small" }, "Everything else can be filled in on the project page."),
       h(
         "div",
@@ -1624,11 +1725,8 @@ async function viewProject(id) {
       "group-field",
       () => (p.group ? p.group.split("/").join(" › ") : h("span", { class: "placeholder" }, readOnly ? "No group" : "Add to a group")),
       (close) => {
-        const list = h("datalist", { id: "project-groups" });
-        loadScan()
-          .then((scan) => list.replaceChildren(...groupNames(scan).map((g) => h("option", { value: g }))))
-          .catch(() => {});
-        const inp = h("input", { type: "text", value: p.group, list: "project-groups", placeholder: "No group (e.g. Platform/Identity)", "aria-label": "Group" });
+        const inp = h("input", { type: "text", value: p.group, placeholder: "No group (e.g. Platform/Identity)", "aria-label": "Group" });
+        const list = wordSuggestions(inp, loadScan().then(groupNames));
         return editorBox([inp, list], {
           commit: () => {
             const v = inp.value.trim().replace(/^\/+|\/+$/g, "");
@@ -2657,74 +2755,23 @@ async function viewProject(id) {
    * Esc closes the list. Returns the list element (placed below the name).
    */
   function peopleSuggestions(name, email, next) {
-    const list = h("ul", { class: "suggestions hidden", role: "listbox" });
     // The people directory (~/.medusa/people.json), loaded fresh for each
     // editor: JIRA refreshes may have added people since the page was opened.
     const directory = api("GET", "/api/people").catch(() => []);
-    let matches = [];
-    let active = -1;
-
-    const close = () => {
-      matches = [];
-      active = -1;
-      list.classList.add("hidden");
-      list.replaceChildren();
-    };
-    const take = (person) => {
-      name.value = person.name;
-      email.value = person.email;
-      close();
-      next.focus();
-    };
-    const show = () => {
-      list.replaceChildren(
-        ...matches.map((m, i) =>
-          h(
-            "li",
-            {
-              class: i === active ? "active" : "",
-              role: "option",
-              onmousedown: (e) => e.preventDefault(), // keep the focus in the editor
-              onclick: () => take(m),
-            },
-            h("span", { class: "avatar mini", "aria-hidden": "true" }, initials(m.name || m.email)),
-            h("span", { class: "suggestion-name" }, m.name || m.email),
-            m.name && m.email ? h("span", { class: "suggestion-email" }, m.email) : null,
-            (m.sources || []).includes("jira") ? h("span", { class: "suggestion-source" }, "JIRA") : null,
-          ),
-        ),
-      );
-      list.classList.toggle("hidden", !matches.length);
-    };
-    const update = async (input) => {
-      const q = input.value;
-      const people = await directory;
-      if (input.value !== q) return; // typed on meanwhile
-      matches = matchPeople(people, q);
-      active = matches.length ? 0 : -1;
-      show();
-    };
-    for (const input of [name, email]) {
-      input.addEventListener("input", () => update(input));
-      input.addEventListener("keydown", (e) => {
-        if (!matches.length) return;
-        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-          e.preventDefault();
-          active = (active + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length;
-          show();
-        } else if (e.key === "Enter" && active >= 0) {
-          e.preventDefault();
-          e.stopPropagation(); // do not save the editor yet
-          take(matches[active]);
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation(); // close the list, not the editor
-          close();
-        }
-      });
-      input.addEventListener("blur", () => setTimeout(close, 150));
-    }
-    return list;
+    return suggestionList([name, email], {
+      find: async (input) => matchPeople(await directory, input.value),
+      render: (m) => [
+        h("span", { class: "avatar mini", "aria-hidden": "true" }, initials(m.name || m.email)),
+        h("span", { class: "suggestion-name" }, m.name || m.email),
+        m.name && m.email ? h("span", { class: "suggestion-email" }, m.email) : null,
+        (m.sources || []).includes("jira") ? h("span", { class: "suggestion-source" }, "JIRA") : null,
+      ],
+      take: (person) => {
+        name.value = person.name;
+        email.value = person.email;
+        next.focus();
+      },
+    });
   }
 
   /**
@@ -3349,13 +3396,14 @@ async function viewProject(id) {
         h("span", { class: `date-value ${dateTone(d.date)}` }, formatDate(d.date)),
       ],
       editor: (d) => {
-        const label = h("input", { type: "text", value: d.label, list: "date-labels", placeholder: "e.g. production" });
+        const label = h("input", { type: "text", value: d.label, placeholder: "e.g. production" });
+        const labels = wordSuggestions(label, st.date_labels || []);
         const date = h("input", { type: "date", value: d.date });
         return {
           fields: [
             h("div", { class: "field-row" }, field("What", label), field("Date", date)),
+            labels,
             d.jira ? h("p", { class: "muted small" }, `The date is taken from ${d.jira} in JIRA and updated from there; the label is yours.`) : null,
-            h("datalist", { id: "date-labels" }, (st.date_labels || []).map((l) => h("option", { value: l }))),
           ],
           read: () => ({ label: label.value.trim(), date: date.value, jira: d.jira || "" }),
         };
