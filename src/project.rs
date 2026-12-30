@@ -1,7 +1,8 @@
 //! The project document: `project.md` with YAML front matter and a Markdown body.
 //!
-//! Unknown front matter keys (e.g. properties added in Obsidian) are preserved
-//! when a project is rewritten.
+//! Unknown front matter keys (e.g. properties added in Obsidian), sections
+//! Medusa does not know, and the order of the sections are preserved when a
+//! project is rewritten.
 
 use std::collections::BTreeMap;
 
@@ -11,7 +12,7 @@ use serde_norway::Value;
 
 use crate::dates::{self, DateEntry};
 use crate::links::{self, Link};
-use crate::markdown::split_section;
+use crate::markdown::{section_lines, section_title, split_sections};
 use crate::meetings::{self, Meeting};
 use crate::members;
 pub use crate::members::Person;
@@ -292,13 +293,57 @@ pub fn detect_link_kind(url: &str) -> &'static str {
     }
 }
 
+/// The sections of `project.md` that Medusa reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Dates,
+    People,
+    Todos,
+    Links,
+    Meetings,
+}
+
+impl Section {
+    /// The order in new documents. Existing documents keep their own order.
+    const ALL: [Section; 5] = [
+        Section::Dates,
+        Section::People,
+        Section::Todos,
+        Section::Links,
+        Section::Meetings,
+    ];
+
+    fn from_title(title: &str) -> Option<Self> {
+        Some(match title.to_ascii_lowercase().as_str() {
+            "dates" => Section::Dates,
+            // "Persons" was written by one earlier version.
+            "people" | "persons" => Section::People,
+            "todos" => Section::Todos,
+            "links" => Section::Links,
+            "meetings" => Section::Meetings,
+            _ => return None,
+        })
+    }
+}
+
+/// A section of the body, in the order of the file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    Known(Section),
+    /// A section added outside Medusa, exactly as written (with its heading).
+    Other(String),
+}
+
 /// A parsed `project.md`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProjectDoc {
     pub front: FrontMatter,
-    /// Markdown body without the leading `# Title` heading and without the
-    /// `## People`, `## Todos`, `## Links` and `## Meetings` sections.
+    /// The leading `# …` heading if it differs from the title (kept).
+    pub heading: Option<String>,
+    /// The text before the first section. It contains no headings.
     pub description: String,
+    /// The sections in the order of the file.
+    pub blocks: Vec<Block>,
     /// The `## Dates` section.
     pub dates: Vec<DateEntry>,
     /// Lines of the dates section that are not dates (kept).
@@ -331,7 +376,8 @@ impl ProjectDoc {
             _ => FrontMatter::default(),
         };
         let mut body = body.trim_start_matches(['\n', '\r']);
-        // Strip the leading H1 if it repeats the title (or if there is no title yet).
+        // The leading H1 is the title (also if there is no title yet).
+        let mut custom_heading = None;
         if let Some(first) = body.lines().next()
             && let Some(heading) = first.strip_prefix("# ")
         {
@@ -339,30 +385,43 @@ impl ProjectDoc {
             if front.title.is_empty() {
                 front.title = heading.to_string();
             }
-            if heading == front.title {
-                body = body[first.len()..].trim_start_matches(['\n', '\r']);
+            if heading != front.title {
+                custom_heading = Some(heading.to_string());
+            }
+            body = &body[first.len()..];
+        }
+        let (description, sections) = split_sections(body);
+        let has_people = sections
+            .iter()
+            .any(|s| section_title(s).is_some_and(|t| t.eq_ignore_ascii_case("People")));
+        let mut blocks = Vec::new();
+        let mut known: Vec<(Section, Vec<String>)> = Vec::new();
+        for text in sections {
+            let section = section_title(text)
+                .filter(|t| !(has_people && t.eq_ignore_ascii_case("Persons")))
+                .and_then(Section::from_title)
+                // Only the first of several sections with the same name is read.
+                .filter(|s| !known.iter().any(|(k, _)| k == s));
+            match section {
+                Some(section) => {
+                    known.push((section, section_lines(text)));
+                    blocks.push(Block::Known(section));
+                }
+                None => blocks.push(Block::Other(text.to_string())),
             }
         }
-        let (rest, section) = split_section(body, "Meetings");
-        let (meetings, meeting_notes) = section
-            .map(|lines| meetings::parse_section(&lines))
-            .unwrap_or_default();
-        let (rest, section) = split_section(&rest, "Links");
-        let (mut links, link_notes) = section
-            .map(|lines| links::parse_section(&lines))
-            .unwrap_or_default();
-        let (rest, section) = split_section(&rest, "People");
-        let (rest, section) = match section {
-            Some(lines) => (rest, Some(lines)),
-            None => split_section(&rest, "Persons"),
+        let lines = |section: Section| {
+            known
+                .iter()
+                .find(|(s, _)| *s == section)
+                .map(|(_, lines)| lines.as_slice())
+                .unwrap_or_default()
         };
-        let (mut people, people_notes) = section
-            .map(|lines| members::parse_section(&lines))
-            .unwrap_or_default();
-        let (rest, section) = split_section(&rest, "Dates");
-        let (mut dates, date_notes) = section
-            .map(|lines| dates::parse_section(&lines))
-            .unwrap_or_default();
+        let (mut dates, date_notes) = dates::parse_section(lines(Section::Dates));
+        let (mut people, people_notes) = members::parse_section(lines(Section::People));
+        let (todos, todo_notes) = todos::parse_section(lines(Section::Todos));
+        let (mut links, link_notes) = links::parse_section(lines(Section::Links));
+        let (meetings, meeting_notes) = meetings::parse_section(lines(Section::Meetings));
         for legacy in std::mem::take(&mut front.dates) {
             if !dates.iter().any(|d| d.label == legacy.label) {
                 dates.push(DateEntry {
@@ -376,10 +435,6 @@ impl ProjectDoc {
                 });
             }
         }
-        let (description, section) = split_section(&rest, "Todos");
-        let (todos, todo_notes) = section
-            .map(|lines| todos::parse_section(&lines))
-            .unwrap_or_default();
         for legacy in std::mem::take(&mut front.people) {
             let known = people.iter().any(|p| {
                 (!legacy.email.is_empty() && p.email.eq_ignore_ascii_case(&legacy.email))
@@ -396,7 +451,9 @@ impl ProjectDoc {
         }
         Ok(Self {
             front,
+            heading: custom_heading,
             description: description.trim().to_string(),
+            blocks,
             dates,
             date_notes,
             people,
@@ -413,27 +470,68 @@ impl ProjectDoc {
     pub fn render(&self) -> Result<String> {
         let yaml = serde_norway::to_string(&self.front).context("serializing front matter")?;
         let yaml = yaml.strip_prefix("---\n").unwrap_or(&yaml);
-        let mut out = format!("---\n{yaml}---\n\n# {}\n", self.front.title);
+        let heading = self.heading.as_ref().unwrap_or(&self.front.title);
+        let mut out = format!("---\n{yaml}---\n\n# {heading}\n");
         let description = self.description.trim();
         if !description.is_empty() {
             out.push('\n');
             out.push_str(description);
             out.push('\n');
         }
-        // Order: description, dates, people, todos, links, meetings.
-        for section in [
-            dates::render_section(&self.dates, &self.date_notes),
-            members::render_section(&self.people, &self.people_notes),
-            todos::render_section(&self.todos, &self.todo_notes),
-            links::render_section(&self.links, &self.link_notes),
-            meetings::render_section(&self.meetings, &self.meeting_notes),
-        ] {
-            if !section.is_empty() {
-                out.push('\n');
-                out.push_str(&section);
+        let mut after_other = false;
+        for block in self.ordered_blocks() {
+            let (text, other) = match block {
+                Block::Known(section) => (self.render_section(section), false),
+                Block::Other(text) => (text, true),
+            };
+            if text.is_empty() {
+                continue;
             }
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            // Adjacent sections from outside Medusa keep their own spacing.
+            let blank_line = out.ends_with("\n\n") || out.ends_with("\n\r\n");
+            if !blank_line && !(after_other && other) {
+                out.push('\n');
+            }
+            out.push_str(&text);
+            after_other = other;
         }
         Ok(out)
+    }
+
+    /// The sections in the order of the file. Sections the file does not have
+    /// yet are placed next to their neighbors in the default order, so new
+    /// documents get the default order however they are filled in.
+    fn ordered_blocks(&self) -> Vec<Block> {
+        let mut blocks = self.blocks.clone();
+        for (i, section) in Section::ALL.into_iter().enumerate() {
+            let position = |s: &Section| blocks.iter().position(|b| *b == Block::Known(*s));
+            if position(&section).is_some() || self.render_section(section).is_empty() {
+                continue;
+            }
+            let at = Section::ALL[..i]
+                .iter()
+                .rev()
+                .find_map(position)
+                .map(|p| p + 1)
+                .or_else(|| Section::ALL[i + 1..].iter().find_map(position))
+                .unwrap_or(blocks.len());
+            blocks.insert(at, Block::Known(section));
+        }
+        blocks
+    }
+
+    /// The Markdown of a section (empty if there is nothing in it).
+    fn render_section(&self, section: Section) -> String {
+        match section {
+            Section::Dates => dates::render_section(&self.dates, &self.date_notes),
+            Section::People => members::render_section(&self.people, &self.people_notes),
+            Section::Todos => todos::render_section(&self.todos, &self.todo_notes),
+            Section::Links => links::render_section(&self.links, &self.link_notes),
+            Section::Meetings => meetings::render_section(&self.meetings, &self.meeting_notes),
+        }
     }
 }
 
@@ -490,8 +588,6 @@ dates:
   - label: production
     date: 2027-03-01
     note: after freeze
-checkin:
-  interval: weekly
 aliases: [auth]
 ---
 
@@ -534,12 +630,9 @@ Move all services to Okta.
             doc.dates[0].extra,
             vec![("note".into(), "after freeze".into())]
         );
-        assert!(doc.front.extra.contains_key("checkin"));
         assert!(doc.front.extra.contains_key("aliases"));
-        assert_eq!(
-            doc.description,
-            "Move all services to Okta.\n\n## Notes\n- one"
-        );
+        assert_eq!(doc.description, "Move all services to Okta.");
+        assert_eq!(doc.blocks, vec![Block::Other("## Notes\n- one\n".into())]);
     }
 
     #[test]
@@ -557,7 +650,41 @@ Move all services to Okta.
         assert!(rendered.ends_with(
             "- one\n\n## Dates\n\n| What | Date | note |\n| --- | --- | --- |\n| production | 2027-03-01 | after freeze |\n\n## People\n\n| Who | Role | slack |\n| --- | --- | --- |\n| Jane Doe <jane@example.com> | architect | U012 |\n\n## Links\n\n- [Epic](https://example.atlassian.net/browse/AUTH-1)\n  - kind: jira\n  - monitor: true\n  - description:\n    Scope of the migration\n  - todos:\n    - [ ] Ask about scope (created: 2026-12-20, due: 2027-01-05, priority: high)\n    - [x] Read epic (done: 2026-12-21)\n"
         ), "{rendered}");
-        assert_eq!(ProjectDoc::parse(&rendered).unwrap(), doc);
+        assert_eq!(rerender(&rendered), rendered);
+    }
+
+    fn rerender(text: &str) -> String {
+        ProjectDoc::parse(text).unwrap().render().unwrap()
+    }
+
+    #[test]
+    fn section_order_and_other_sections_are_kept() {
+        let text = "---\ntitle: X\nstatus: active\n---\n\n# X\n\nIntro\n\n### Sub\nText  \n\n## Links\n\n- <https://a.example>\n\n## Notes\n* one\n\n\n```\n## Todos\n```\n## More\n### Deep\n\n\n## Todos\n\n- [ ] a\n\n## Todos\nmine\n\n# Top\n\n## People\n\n| Who | Role |\n| --- | --- |\n| Jane <jane@example.com> | architect |\n\n## End\nno newline";
+        let mut doc = ProjectDoc::parse(text).unwrap();
+        assert_eq!(doc.description, "Intro");
+        assert_eq!((doc.links.len(), doc.todos.len()), (1, 1));
+        assert_eq!(doc.render().unwrap(), text);
+
+        // Edits change only their own section; emptied sections are dropped.
+        doc.todos[0].text = "b".into();
+        doc.links.clear();
+        let expected = text
+            .replace("- [ ] a", "- [ ] b")
+            .replace("## Links\n\n- <https://a.example>\n\n", "");
+        assert_eq!(doc.render().unwrap(), expected);
+    }
+
+    #[test]
+    fn new_sections_go_next_to_their_neighbors() {
+        let text = "---\ntitle: X\n---\n# X\n\n## Links\n\n- <https://a.example>\n\n## Dates\n\n| What | Date |\n| --- | --- |\n| go | 2027-01-01 |\n\n## Notes\n";
+        let mut doc = ProjectDoc::parse(text).unwrap();
+        doc.todos = vec![Todo {
+            text: "a".into(),
+            ..Default::default()
+        }];
+        let rendered = doc.render().unwrap();
+        let headings: Vec<&str> = rendered.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(headings, ["## Links", "## Dates", "## Todos", "## Notes"]);
     }
 
     #[test]
@@ -585,7 +712,9 @@ Move all services to Okta.
     #[test]
     fn different_heading_is_kept() {
         let doc = ProjectDoc::parse("---\ntitle: A\n---\n# B\ntext").unwrap();
-        assert_eq!(doc.description, "# B\ntext");
+        assert_eq!(doc.description, "text");
+        let rendered = doc.render().unwrap();
+        assert!(rendered.ends_with("---\n\n# B\n\ntext\n"), "{rendered}");
     }
 
     #[test]

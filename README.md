@@ -37,7 +37,6 @@ with any editor.
   - [AI Agents](#ai-agents)
 - [Todos](#todos)
 - [Meetings](#meetings)
-- [Project Check-ins](#project-check-ins)
 - [Web UI](#web-ui)
 - [Configuration](#configuration)
 - [Updating](#updating)
@@ -151,8 +150,7 @@ A project is a **directory** containing a `project.md` file. Each project has:
   free text; suggested labels are configurable)
 - **Meetings** — dropped from Outlook (`.ics` or invitation e-mail), with
   participants, description, attachments and todos
-- **Todos** — manual or derived from Slack and meetings
-- **Check-in history** — periodic status updates
+- **Todos** — manual or derived from Slack and JIRA
 
 ### Groups (Folder Hierarchy)
 
@@ -186,8 +184,7 @@ Archiving a project **moves its directory into a configurable archive folder**
 Archived projects are:
 
 - excluded from search and default views,
-- not monitored (no JIRA polling, no Slack monitoring, no meeting tracking, no
-  check-ins).
+- not monitored (no JIRA polling, no Slack monitoring, no meeting tracking).
 
 They can be viewed in a separate "Archive" view. Un-archiving moves the project
 back to its original location.
@@ -214,21 +211,23 @@ Auth Migration/
 ├── project.md               # metadata, description, people, todos, links, meetings
 ├── attachments/             # files attached to meetings
 │   └── Slides.pdf
-├── summaries/               # AI summaries of links, one file per link
-│   └── AUTH-123 Migrate services 3f2a9c1e.md
-├── checkins/
-│   └── 2026-12-15.md        # periodic check-in answers
-└── slack/
-    └── <thread-id>.md       # captured thread summaries
+└── summaries/               # AI summaries of links, one file per link
+    └── AUTH-123 Migrate services 3f2a9c1e.md
 ```
 
 ### `project.md` Example
 
 The front matter (readable by Obsidian's Properties and Dataview) holds the
-title, status and tags; everything else lives in sections of the body, in
-this order: description, `## Dates`, `## People`, `## Todos`, `## Links`,
-`## Meetings`. They read naturally in Obsidian, and todos are regular
+title, status and tags; everything else lives in the body. The description is
+the text at the top, up to the first heading (it cannot contain headings
+itself). The sections `## Dates`, `## People`, `## Todos`, `## Links` and
+`## Meetings` follow. They read naturally in Obsidian, and todos are regular
 Markdown tasks.
+
+New projects get the sections in this order, but the order does not matter:
+Medusa finds them anywhere in the file and keeps the order of existing files.
+Any other sections, added in Obsidian or elsewhere, are kept as they are and
+where they are. Medusa does not show or edit them.
 
 Dates and people are tables. A person is written as `Name <email>` (the
 email is a link in Obsidian and easy to copy), as are meeting participants.
@@ -242,8 +241,6 @@ columns, and the list formats.
 title: Auth Migration
 status: active
 tags: [security, platform]
-checkin:
-  interval: weekly
 ---
 
 # Auth Migration
@@ -327,8 +324,7 @@ Unknown properties are kept.
 ### Todo Format
 
 Todos are Markdown tasks with their dates in parentheses. The project's own
-todos live in the `## Todos` section of `project.md` (between the description
-and `## Links`); todos of a link live below that link (see [Links](#links)):
+todos live in the `## Todos` section of `project.md`; todos of a link live below that link (see [Links](#links)):
 
 ```markdown
 ## Todos
@@ -693,17 +689,16 @@ written again; "Refresh" in the popup writes a new one. ✨ is in color when a
 link has a summary. Content is sent to the configured AI — local models keep
 it on your machine.
 
-Planned: summarizing Slack threads in which you are mentioned, extracting
-action items, and check-in summaries.
+Planned: summarizing Slack threads in which you are mentioned, and extracting
+action items.
 
 ---
 
 ## Todos
 
-- Todos belong to a project (or to a global inbox if they cannot be assigned).
+- Todos belong to a project, or to one of its links or meetings.
 - Sources: manual entry, Slack mentions, Slack reactions, JIRA status
-  changes, meeting action items, check-ins.
-- Each todo links back to its source (Slack thread, meeting note, check-in).
+  changes.
 - Todos can have a due date and be completed in the web UI or directly in
   Obsidian.
 - Todos also have a created date.
@@ -720,7 +715,6 @@ action items, and check-in summaries.
 - Slack todos record why they were created: `via: mention` or
   `via: reaction`, e.g.
   `- [ ] Can you review? (created: 2026-12-01, slack: 1700000000.000100, via: mention)`.
-- A global todo view aggregates todos across all active projects.
 
 ---
 
@@ -789,21 +783,6 @@ as well).
 
 ---
 
-## Project Check-ins
-
-Medusa periodically asks you about each active project (interval configurable
-per project, e.g. weekly):
-
-- What is the current progress and state?
-- Did the regular meetings take place? (pre-filled from the project's meetings)
-- Are there new action items or todos?
-
-Prompts appear **in the web UI** and as **desktop notifications**. Answers are
-stored as Markdown in `checkins/` and shown as a timeline in the project view.
-Projects without recent check-ins are highlighted.
-
----
-
 ## Web UI
 
 The web UI is served by the Medusa binary itself (assets embedded in the
@@ -811,14 +790,12 @@ binary) at `http://localhost:<port>`.
 
 Main views:
 
-- **Dashboard** — projects needing attention, open todos, upcoming meetings,
-  pending check-ins.
 - **Projects** — tree view by folder, filter by tag and status, full-text
   search. Drag a project card onto a group (in the sidebar or a group
   heading) to move it there; onto "All projects" to take it out of its
   group. The project folder is moved accordingly.
 - **Project detail** — description, people, links with live JIRA/Slack info,
-  dates, meetings, todos, check-in history. Every field is edited in place:
+  dates, meetings, todos. Every field is edited in place:
   click it, change it, and it is saved when you press Enter or click
   elsewhere (Esc cancels). Links (within their kind), people and todos are
   reordered by drag and drop (grip on the left; ↑/↓ on a focused grip;
@@ -833,13 +810,13 @@ Main views:
   or iCloud Drive), Medusa offers to delete it permanently; those folders
   usually stay in the cloud's recycle bin for a while. "Open in Obsidian" opens the project's
   `project.md` in Obsidian (can be turned off in Settings → Storage).
-- **Todos** — all todos across projects.
 - **Archive** — archived projects.
 - **Settings** — root folder, ignore patterns, port, auto-launch, integrations,
   AI backend, polling intervals, roles, date labels, update.
 
-Planned later: urgent projects, overdue projects, and other attention views
-(to be specified).
+Planned later: a dashboard (projects needing attention, open todos, upcoming
+meetings), a view of all todos across projects, and views of urgent and
+overdue projects (to be specified).
 
 ---
 
@@ -894,9 +871,6 @@ hide_done_after_days = 14       # hide done todos after this many days (0: never
 [meetings]
 my_emails = ["me@example.com"]   # not added to a project's people from meetings
 
-[notifications]
-desktop = true
-
 [ai]
 backend = "openai"                       # "" (none) | "openai" | "anthropic" | "command"
 base_url = "http://localhost:11434/v1"   # Ollama; MLX: http://localhost:8080/v1
@@ -948,9 +922,8 @@ folder are **not** touched.
 - **Frontend:** static assets embedded into the binary at build time.
 - **Storage:** Markdown + YAML front matter in the root folder; file watcher for
   external changes.
-- **Background jobs:** in-process scheduler for JIRA refresh, Slack polling,
-  and check-in reminders. No external queue or cron.
-- **Notifications:** in-app and desktop notifications.
+- **Background jobs:** in-process scheduler for JIRA refresh and Slack polling. No
+  external queue or cron.
 - **Platforms:** Linux and macOS.
 
 ---
@@ -959,7 +932,9 @@ folder are **not** touched.
 
 1. **MVP:** project model, Markdown storage, folder groups, tags, links,
    archiving, web UI, install/start/stop/uninstall, auto-launch.
-2. **Todos and check-ins.**
+2. **Todos.** Done for projects, links and meetings; planned: a view of all
+   todos across projects, and periodic check-ins that ask about the progress
+   of each project.
 3. **JIRA integration** (incl. people autocomplete).
 4. **Slack monitoring** and todo extraction (incl. people autocomplete).
 5. ~~**Calendar:**~~ Done differently: meetings are dropped from Outlook onto
@@ -967,7 +942,7 @@ folder are **not** touched.
 6. **AI agents** for summaries. Done: AI summaries of JIRA, wiki and Slack
    links (Ollama, MLX, LM Studio, OpenAI, GitHub Models, Claude, local
    commands); more AI features planned.
-7. **Attention views:** urgent and overdue projects.
+7. **Attention views:** dashboard, urgent and overdue projects.
 8. ~~**In-app updates.**~~ Done: update notification, Settings → Updates,
    `medusa update`.
 9. **Later:** Microsoft Graph integration, OS keychain for secrets.
@@ -976,9 +951,6 @@ folder are **not** touched.
 
 ## Open Questions
 
-- **Dragging meetings out of Outlook:** which Outlook client is used (web,
-  new Outlook, classic)? Classic Outlook on Windows drags `.msg` files, which
-  Medusa cannot read; there, meetings have to be saved as `.ics` first.
 - **Definitions for "urgent" and "overdue" projects:** to be specified.
 
 ---

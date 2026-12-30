@@ -1,46 +1,72 @@
 //! Small helpers for the line-based Markdown sections of `project.md`.
 
-/// Splits a Markdown body into the text outside the `## <title>` section and
-/// the lines of that section (without its heading). Text after the section is
-/// appended to the text before it. Headings in code fences are ignored.
-pub fn split_section(body: &str, title: &str) -> (String, Option<Vec<String>>) {
-    let lines: Vec<&str> = body.lines().collect();
-    let mut fence = false;
-    let mut start = None;
-    let mut end = lines.len();
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            fence = !fence;
-            continue;
-        }
-        if fence {
-            continue;
-        }
-        match start {
-            None if is_section_heading(line, title) => start = Some(i),
-            Some(_) if heading_level(line).is_some_and(|l| l <= 2) => {
-                end = i;
-                break;
+/// Splits a Markdown body at its headings: the text before the first heading
+/// (of any level), and the sections. A section starts at the first heading or
+/// at a heading of level 1 or 2 and includes its subheadings. Headings in code
+/// fences are ignored. The parts are unchanged slices of `body`.
+pub fn split_sections(body: &str) -> (&str, Vec<&str>) {
+    let mut starts = Vec::new();
+    // The character and length of the open code fence.
+    let mut fence: Option<(char, usize)> = None;
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let t = line.trim();
+        let marker = t.chars().next().unwrap_or(' ');
+        let count = t.chars().take_while(|c| *c == marker).count();
+        let is_fence = matches!(marker, '`' | '~') && count >= 3;
+        match fence {
+            Some((open, len)) => {
+                if is_fence && marker == open && count >= len && t.len() == count {
+                    fence = None;
+                }
             }
-            _ => {}
+            // "```code```" on one line is inline code, not a fence.
+            None if is_fence && !(marker == '`' && t[count..].contains('`')) => {
+                fence = Some((marker, count));
+            }
+            None => {
+                if heading_level(line.trim_end()).is_some_and(|l| l <= 2 || starts.is_empty()) {
+                    starts.push(start);
+                }
+            }
         }
     }
-    let Some(start) = start else {
-        return (body.to_string(), None);
-    };
-    let before = lines[..start].join("\n");
-    let after = lines[end..].join("\n");
-    let text = match (before.trim().is_empty(), after.trim().is_empty()) {
-        (_, true) => before.trim_end().to_string(),
-        (true, false) => after.trim().to_string(),
-        (false, false) => format!("{}\n\n{}", before.trim_end(), after.trim()),
-    };
-    let section = lines[start + 1..end]
+    let intro = &body[..starts.first().copied().unwrap_or(body.len())];
+    let sections = starts
         .iter()
-        .map(|l| l.to_string())
+        .enumerate()
+        .map(|(i, start)| &body[*start..starts.get(i + 1).copied().unwrap_or(body.len())])
         .collect();
-    (text, Some(section))
+    (intro, sections)
+}
+
+/// The title of a section returned by [`split_sections`] if it starts with a
+/// level 2 heading.
+pub fn section_title(section: &str) -> Option<&str> {
+    let line = section.lines().next()?;
+    (heading_level(line) == Some(2)).then(|| line[2..].trim())
+}
+
+/// The lines of a section without its heading.
+pub fn section_lines(section: &str) -> Vec<String> {
+    section.lines().skip(1).map(str::to_string).collect()
+}
+
+/// The text outside the `## <title>` section and the lines of that section.
+#[cfg(test)]
+pub fn split_section(body: &str, title: &str) -> (String, Option<Vec<String>>) {
+    let (intro, mut sections) = split_sections(body);
+    let found = sections
+        .iter()
+        .position(|s| section_title(s).is_some_and(|t| t.eq_ignore_ascii_case(title)))
+        .map(|i| section_lines(sections.remove(i)));
+    if found.is_none() {
+        return (body.to_string(), None);
+    }
+    let rest = format!("{intro}{}", sections.concat());
+    (rest.trim_end().to_string(), found)
 }
 
 fn heading_level(line: &str) -> Option<usize> {
@@ -48,10 +74,6 @@ fn heading_level(line: &str) -> Option<usize> {
     let rest = &line[level..];
     ((1..=6).contains(&level) && (rest.is_empty() || rest.starts_with([' ', '\t'])))
         .then_some(level)
-}
-
-fn is_section_heading(line: &str, title: &str) -> bool {
-    heading_level(line) == Some(2) && line[2..].trim().eq_ignore_ascii_case(title)
 }
 
 /// Leading indentation in columns (a tab counts as 4).
@@ -170,4 +192,28 @@ pub fn parse_tables(lines: &[String], mut row: impl FnMut(&[String], Vec<String>
         }
     }
     rest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sections_are_unchanged_slices() {
+        let body = "Intro\n#tag\n\n### Sub\n## A \n### A.1\n```md\n~~~\n## no\n```\n# B\r\nend";
+        let (intro, sections) = split_sections(body);
+        assert_eq!(intro, "Intro\n#tag\n\n");
+        assert_eq!(
+            sections,
+            vec![
+                "### Sub\n",
+                "## A \n### A.1\n```md\n~~~\n## no\n```\n",
+                "# B\r\nend"
+            ]
+        );
+        assert_eq!(section_title(sections[1]), Some("A"));
+        assert_eq!(section_title(sections[2]), None);
+        assert_eq!(split_sections("## A"), ("", vec!["## A"]));
+        assert_eq!(split_sections("```x``` y\n## A").1.len(), 1);
+    }
 }

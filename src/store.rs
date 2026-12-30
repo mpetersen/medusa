@@ -1251,6 +1251,13 @@ fn clean_input(mut input: ProjectInput) -> Result<ProjectInput> {
     input.dates.sort_by(|a, b| a.date.cmp(&b.date));
     input.links.sort_by_key(|l| kind_rank(&l.kind));
     input.description = input.description.trim().replace("\r\n", "\n");
+    // A heading would start a new section of the file.
+    if !crate::markdown::split_sections(&input.description)
+        .1
+        .is_empty()
+    {
+        return Err(invalid("the description cannot contain headings"));
+    }
     Ok(input)
 }
 
@@ -1960,6 +1967,27 @@ mod tests {
             ..Default::default()
         }];
         assert!(s.create(bad).is_err());
+    }
+
+    #[test]
+    fn other_sections_survive_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.create(input("X", "")).unwrap();
+        let file = dir.path().join("X/project.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{text}\nOld\n\n## Notes\n* mine\n")).unwrap();
+        assert_eq!(s.load("X").unwrap().description, "Old");
+
+        let mut upd = input("X", "");
+        upd.description = "New\n```\n# comment\n```".into();
+        s.update("X", upd.clone()).unwrap();
+        let expected = format!("{text}\nNew\n```\n# comment\n```\n\n## Notes\n* mine\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+
+        upd.description = "New\n## Links".into();
+        assert!(s.update("X", upd).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
     }
 
     #[test]

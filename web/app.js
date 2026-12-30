@@ -1839,6 +1839,22 @@ async function viewProject(id) {
     return box;
   }
 
+  /** Whether Markdown has a heading outside code fences (it would start a new section of the file). */
+  function hasHeading(text) {
+    let fence = null;
+    for (const line of text.split("\n")) {
+      const [, marker, rest] = line.trim().match(/^(`{3,}|~{3,})(.*)$/) || [];
+      if (fence) {
+        if (marker && marker[0] === fence[0] && marker.length >= fence.length && !rest) fence = null;
+      } else if (marker && !(marker[0] === "`" && rest.includes("`"))) {
+        fence = marker;
+      } else if (/^#{1,6}(\s|$)/.test(line)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function descriptionField() {
     return editable(
       "div",
@@ -1851,6 +1867,10 @@ async function viewProject(id) {
           hint: `Markdown · ${hintKeys}+Enter or click outside to save · Esc to cancel`,
           commit: () => {
             const v = ta.value.trim();
+            if (hasHeading(v)) {
+              toast("The description cannot contain headings (lines starting with #)", "error");
+              return false;
+            }
             if (v !== p.description) {
               p.description = v;
               save();
