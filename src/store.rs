@@ -238,6 +238,34 @@ pub struct TodoDto {
     pub via: String,
 }
 
+/// Where a todo of a project is: in a link (URL), in a meeting (key), or, if
+/// both are missing, in the project's own list.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TodoOwner {
+    #[serde(default)]
+    pub link: Option<String>,
+    #[serde(default)]
+    pub meeting: Option<String>,
+}
+
+/// The new values of a single todo; missing ones stay as they are.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TodoChange {
+    #[serde(default)]
+    pub text: Option<String>,
+    /// `YYYY-MM-DD` or empty.
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub done: Option<bool>,
+    /// With `done: true`: the date it was done (default: today).
+    #[serde(default)]
+    pub completed: String,
+    /// Removes the todo.
+    #[serde(default)]
+    pub delete: bool,
+}
+
 /// Fields editable through the web UI. Everything else in `project.md` is kept.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProjectInput {
@@ -881,6 +909,94 @@ impl Store {
             write_atomic(&file, doc.render()?.as_bytes())?;
         }
         Ok(added)
+    }
+
+    /// Changes a single todo. `todo` is the todo as the UI knows it and
+    /// `index` its position in the list of its owner. Fails with a conflict
+    /// if the file does not have this todo (anymore), or has several like it
+    /// and none at `index`.
+    pub fn update_todo(
+        &self,
+        id: &str,
+        owner: &TodoOwner,
+        index: usize,
+        todo: &TodoDto,
+        change: &TodoChange,
+    ) -> Result<Project> {
+        if self.load(id)?.archived {
+            return Err(invalid("archived projects are read-only"));
+        }
+        let file = self.dir_of(id).join(PROJECT_FILE);
+        let mut doc = ProjectDoc::parse(&std::fs::read_to_string(&file)?)?;
+        let list = match (&owner.link, &owner.meeting) {
+            (Some(url), _) => doc
+                .links
+                .iter_mut()
+                .find(|l| l.url == *url)
+                .map(|l| &mut l.todos),
+            (None, Some(key)) => doc
+                .meetings
+                .iter_mut()
+                .find(|m| m.key() == *key)
+                .map(|m| &mut m.todos),
+            (None, None) => Some(&mut doc.todos),
+        };
+        let same = |t: &Todo| {
+            // `via` may be known from the Slack state only.
+            let stored = todo_dto(t.clone());
+            TodoDto {
+                via: todo.via.clone(),
+                ..stored
+            } == *todo
+        };
+        let found = list.and_then(|list| {
+            let at = if list.get(index).is_some_and(same) {
+                index
+            } else {
+                let mut matches = (0..list.len()).filter(|i| same(&list[*i]));
+                matches.next().filter(|_| matches.next().is_none())?
+            };
+            Some((list, at))
+        });
+        let Some((list, at)) = found else {
+            return Err(StoreError::Conflict(format!(
+                "the todo {:?} was changed or removed in the meantime",
+                todo.text
+            ))
+            .into());
+        };
+        if change.delete {
+            list.remove(at);
+        } else {
+            let target = &mut list[at];
+            if let Some(text) = &change.text {
+                target.text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if target.text.is_empty() {
+                    return Err(invalid("a todo needs a text"));
+                }
+            }
+            if let Some(due) = &change.due {
+                target.due = due.trim().into();
+            }
+            if let Some(done) = change.done {
+                target.done = done;
+                target.completed = match (done, change.completed.trim()) {
+                    (false, _) => String::new(),
+                    (true, "") => today(),
+                    (true, date) => date.into(),
+                };
+            }
+            for date in [&change.due, &change.done.map(|_| target.completed.clone())]
+                .into_iter()
+                .flatten()
+            {
+                if !date.trim().is_empty() && !is_valid_date(date.trim()) {
+                    return Err(invalid(format!("{date:?} is not a date (YYYY-MM-DD)")));
+                }
+            }
+        }
+        write_atomic(&file, doc.render()?.as_bytes())?;
+        self.load(id)
     }
 
     /// Creates an (empty) group folder.
@@ -2049,6 +2165,92 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(")\n  A note\n"), "{text}");
+    }
+
+    #[test]
+    fn update_single_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let text = "---\ntitle: X\nstatus: active\n---\n\n# X\n\n## Notes\n* mine\n\n## Links\n\n- <https://a.example>\n  - kind: other\n  - todos:\n    - [ ] in link (created: 2026-12-01, prio: high)\n      A note\n\n## Todos\n\n- [ ] same\n  first\n- [ ] same\n  second\n- [ ] own (due: 2027-01-08)\n\n## Meetings\n\n- Sync\n  - date: 2026-12-17\n  - uid: u1\n  - todos:\n    - [ ] in meeting (created: 2026-12-17)\n";
+        write(dir.path(), "X/project.md", text);
+        let file = dir.path().join("X/project.md");
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let is_conflict = |r: Result<Project>| {
+            matches!(
+                r.unwrap_err().downcast_ref::<StoreError>(),
+                Some(StoreError::Conflict(_))
+            )
+        };
+        let p = s.load("X").unwrap();
+        let own = TodoOwner::default();
+        let link = TodoOwner {
+            link: Some("https://a.example".into()),
+            ..Default::default()
+        };
+        let meeting = TodoOwner {
+            meeting: Some(p.meetings[0].key.clone()),
+            ..Default::default()
+        };
+        let done = TodoChange {
+            done: Some(true),
+            completed: "2026-12-30".into(),
+            ..Default::default()
+        };
+        let delete = TodoChange {
+            delete: true,
+            ..Default::default()
+        };
+
+        // Only the todo itself changes; attributes, notes and other sections stay.
+        let in_link = &p.links[0].todos[0];
+        s.update_todo("X", &link, 0, in_link, &done).unwrap();
+        let expected = text.replace(
+            "[ ] in link (created: 2026-12-01, prio: high)",
+            "[x] in link (created: 2026-12-01, done: 2026-12-30, prio: high)",
+        );
+        assert_eq!(read(), expected);
+        // The UI's version is outdated now.
+        assert!(is_conflict(s.update_todo("X", &link, 0, in_link, &done)));
+
+        let edit = TodoChange {
+            text: Some(" new  text ".into()),
+            due: Some(String::new()),
+            ..Default::default()
+        };
+        // A wrong position does not matter if the todo is unique.
+        s.update_todo("X", &own, 0, &p.todos[2], &edit).unwrap();
+        let expected = expected.replace("own (due: 2027-01-08)", "new text");
+        assert_eq!(read(), expected);
+
+        // Equal todos are told apart by their position.
+        assert!(is_conflict(s.update_todo(
+            "X",
+            &own,
+            2,
+            &p.todos[1],
+            &delete
+        )));
+        s.update_todo("X", &own, 1, &p.todos[1], &delete).unwrap();
+        let expected = expected.replace("- [ ] same\n  second\n", "");
+        assert_eq!(read(), expected);
+
+        let in_meeting = &p.meetings[0].todos[0];
+        let bad = TodoChange {
+            due: Some("soon".into()),
+            ..Default::default()
+        };
+        assert!(s.update_todo("X", &meeting, 0, in_meeting, &bad).is_err());
+        assert_eq!(read(), expected);
+        let p = s
+            .update_todo("X", &meeting, 0, in_meeting, &delete)
+            .unwrap();
+        assert!(p.meetings[0].todos.is_empty());
+
+        let archived = s.archive("X").unwrap();
+        assert!(
+            s.update_todo(&archived.id, &own, 0, &archived.todos[0], &done)
+                .is_err()
+        );
     }
 
     #[test]

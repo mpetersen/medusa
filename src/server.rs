@@ -162,6 +162,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/project/archive", post(archive_project))
         .route("/api/project/unarchive", post(unarchive_project))
         .route("/api/project/move", post(move_project))
+        .route("/api/project/todo", post(update_todo))
         .route(
             "/api/project/summary",
             get(get_summary).post(create_summary),
@@ -1357,6 +1358,29 @@ async fn move_project(
 ) -> ApiResult<Project> {
     let _guard = state.write_lock.lock().await;
     let project = store(&state).await?.move_to_group(&q.id, &body.group)?;
+    Ok(annotate(&state, project).await)
+}
+
+#[derive(Deserialize)]
+struct TodoBody {
+    #[serde(default)]
+    owner: crate::store::TodoOwner,
+    #[serde(default)]
+    index: usize,
+    todo: crate::store::TodoDto,
+    change: crate::store::TodoChange,
+}
+
+/// Changes a single todo (the view of all todos), leaving everything else in
+/// the project as it is in the file.
+async fn update_todo(
+    State(state): State<Shared>,
+    Query(q): Query<IdQuery>,
+    Json(body): Json<TodoBody>,
+) -> ApiResult<Project> {
+    let _guard = state.write_lock.lock().await;
+    let store = store(&state).await?;
+    let project = store.update_todo(&q.id, &body.owner, body.index, &body.todo, &body.change)?;
     Ok(annotate(&state, project).await)
 }
 

@@ -702,6 +702,7 @@ action items.
 - Todos can have a due date and be completed in the web UI or directly in
   Obsidian.
 - Todos also have a created date.
+- The **Todos** view lists the todos of all projects (see [Web UI](#web-ui)).
 - Todos live in `project.md`: the project's own todos in the `## Todos`
   section, todos attached to a link below that link in `## Links` (see
   [Todo Format](#todo-format)). On the project page they are shown below the
@@ -810,13 +811,19 @@ Main views:
   or iCloud Drive), Medusa offers to delete it permanently; those folders
   usually stay in the cloud's recycle bin for a while. "Open in Obsidian" opens the project's
   `project.md` in Obsidian (can be turned off in Settings → Storage).
+- **Todos** — the open todos of all projects (also of their links and
+  meetings; archived projects are left out), grouped by due date: overdue, due
+  within a week, later, no due date. Filter by text, group and tag; "Show done
+  and older" adds the hidden ones. Todos are checked off, edited and removed
+  in place; only the todo itself is changed in the project's file. If it was
+  changed elsewhere in the meantime, nothing is overwritten and the list is
+  loaded again. New todos are added on the project page.
 - **Archive** — archived projects.
 - **Settings** — root folder, ignore patterns, port, auto-launch, integrations,
   AI backend, polling intervals, roles, date labels, update.
 
 Planned later: a dashboard (projects needing attention, open todos, upcoming
-meetings), a view of all todos across projects, and views of urgent and
-overdue projects (to be specified).
+meetings), and views of urgent and overdue projects (to be specified).
 
 ---
 
@@ -932,9 +939,8 @@ folder are **not** touched.
 
 1. **MVP:** project model, Markdown storage, folder groups, tags, links,
    archiving, web UI, install/start/stop/uninstall, auto-launch.
-2. **Todos.** Done for projects, links and meetings; planned: a view of all
-   todos across projects, and periodic check-ins that ask about the progress
-   of each project.
+2. **Todos.** Done, including the view of all todos across projects; planned:
+   periodic check-ins that ask about the progress of each project.
 3. **JIRA integration** (incl. people autocomplete).
 4. **Slack monitoring** and todo extraction (incl. people autocomplete).
 5. ~~**Calendar:**~~ Done differently: meetings are dropped from Outlook onto

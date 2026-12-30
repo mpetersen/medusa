@@ -354,6 +354,147 @@ function onPointerOutside(el, fn) {
 }
 
 /**
+ * An editor box: commits when focus leaves it or on Enter (Ctrl/⌘+Enter in
+ * multi-line fields unless `enterCommits`), cancels on Escape. `commit`
+ * may return false to keep the editor open (invalid input).
+ */
+function editorBox(fields, { commit, cancel, enterCommits = false, hint = null }) {
+  const box = h("div", { class: "editor" }, h("div", { class: "editor-fields" }, fields), hint ? h("div", { class: "editor-hint" }, hint) : null);
+  let done = false;
+  const finish = (ok) => {
+    if (done) return;
+    if (ok && commit() === false) return;
+    done = true;
+    stopOutside();
+    if (!ok) cancel();
+  };
+  box.addEventListener("focusout", (e) => {
+    if (e.relatedTarget && !box.contains(e.relatedTarget)) finish(true);
+  });
+  const stopOutside = onPointerOutside(box, () => finish(true));
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      finish(false);
+    } else if (e.key === "Enter" && (enterCommits || e.target.tagName !== "TEXTAREA" || e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      finish(true);
+    }
+  });
+  return box;
+}
+
+const field = (label, el) => h("label", { class: "field" }, h("span", {}, label), el);
+
+/** What a todo's form saves: one line of text. */
+const todoText = (input) => input.value.replace(/\s+/g, " ").trim();
+
+/**
+ * The form of a todo (null: a new one), used by the project page and the view
+ * of all todos. `save(text, due)` is called if there is something to save,
+ * `remove()` when the text was cleared; `close()` always follows.
+ */
+function todoEditor(t, { save, remove, close }) {
+  const text = h("input", { type: "text", value: t ? t.text : "", placeholder: "What needs to be done?" });
+  const due = h("input", { type: "date", value: t ? t.due : "" });
+  const box = editorBox(
+    [
+      field("Todo", text),
+      h(
+        "div",
+        { class: "field-row" },
+        field("Due", due),
+        !t || t.created
+          ? h("div", { class: "field static" }, h("span", {}, "Created"), h("span", { class: "static-value" }, formatDate(t ? t.created : todayIso())))
+          : null,
+        t && t.done && t.completed
+          ? h("div", { class: "field static" }, h("span", {}, "Done"), h("span", { class: "static-value" }, formatDate(t.completed)))
+          : null,
+      ),
+    ],
+    {
+      enterCommits: true,
+      hint: t ? "Enter to save · Esc to cancel · clear the text to delete" : "Enter to add · Esc to cancel",
+      commit: () => {
+        const v = todoText(text);
+        if (!v) {
+          if (t) remove();
+        } else if (!t || v !== t.text || due.value !== t.due) {
+          save(v, due.value);
+        }
+        close();
+      },
+      cancel: close,
+    },
+  );
+  return h("li", { class: "todo-editor" }, box);
+}
+
+/** Puts the cursor into the todo form in `root` (after it was rendered). */
+function focusTodoEditor(root) {
+  requestAnimationFrame(() => {
+    const inp = root.querySelector(".todo-editor input[type=text]");
+    if (!inp) return;
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  });
+}
+
+/**
+ * A todo as a row: checkbox, text, dates. Clicking it calls `edit()`.
+ * opts: readOnly, handle (drag handle), origin (node, where the todo belongs),
+ *       edit(), toggle(done), remove()
+ */
+function todoRow(t, { readOnly = false, handle = null, origin = null, edit, toggle, remove }) {
+  const tone = t.due && !t.done ? dateTone(t.due) : "";
+  const li = h(
+    "li",
+    {
+      class: `todo ${t.done ? "done" : ""} ${readOnly ? "" : "clickable"}`,
+      tabindex: readOnly ? null : 0,
+      title: readOnly ? null : "Click to edit this todo",
+      onclick: (e) => {
+        if (!readOnly && !e.target.closest("input, button, a, .drag-handle")) edit();
+      },
+      onkeydown: (e) => {
+        if (!readOnly && e.target === li && e.key === "Enter") {
+          e.preventDefault();
+          edit();
+        }
+      },
+    },
+    handle,
+    h("input", {
+      type: "checkbox",
+      checked: t.done,
+      disabled: readOnly,
+      "aria-label": t.done ? "Mark as open" : "Mark as done",
+      onchange: (e) => toggle(e.target.checked),
+    }),
+    h("span", { class: "todo-text" }, inline(t.text)),
+    h(
+      "span",
+      { class: "todo-meta" },
+      t.due ? h("span", { class: `todo-due ${tone}`, title: `Due ${formatDate(t.due)}` }, `due ${t.done ? formatDate(t.due) : relativeDate(t.due)}`) : null,
+      t.done && t.completed
+        ? h("span", { class: "todo-date", title: `Done ${formatDate(t.completed)}` }, `done ${formatDate(t.completed)}`)
+        : t.created
+          ? h("span", { class: "todo-date", title: `Created ${formatDate(t.created)}` }, formatDate(t.created))
+          : null,
+    ),
+    origin,
+    readOnly
+      ? null
+      : [
+          h("button", { type: "button", class: "icon-button edit", title: "Edit todo", "aria-label": "Edit todo", onclick: edit }, "✎"),
+          h("button", { type: "button", class: "icon-button remove", title: "Remove todo", "aria-label": "Remove todo", onclick: remove }, "✕"),
+        ],
+  );
+  return li;
+}
+
+/**
  * Drag-and-drop reordering of the rows of `list`: its direct `li` children
  * with a `sortItem` (the data item). Rows are dragged by their
  * `.drag-handle`; a focused handle also moves its row with ↑/↓. Nested
@@ -572,10 +713,25 @@ function isOldTodo(t) {
   return t.via === "mention" && after(st.hide_mentions_after_days ?? 14, t.created);
 }
 
+/**
+ * All todos of a project with where they are: { todo, index, owner, origin }.
+ * `owner` and `index` (the position in the owner's list) address the todo in
+ * the API; `origin` is the title of its link or meeting ("" for the
+ * project's own todos).
+ */
+function projectTodos(p) {
+  const from = (todos, owner, origin) => (todos || []).map((todo, index) => ({ todo, index, owner, origin }));
+  return [
+    ...from(p.todos, {}, ""),
+    ...p.links.flatMap((l) => from(l.todos, { link: l.url }, l.title || shortUrl(l.url))),
+    ...(p.meetings || []).flatMap((m) => from(m.todos, { meeting: m.key }, m.title)),
+  ];
+}
+
 /** Open todos of a project (its own, its links' and its meetings'), with overdue and due-soon ones. */
 function todoStats(p) {
-  const open = [p.todos || [], ...p.links.map((l) => l.todos || []), ...(p.meetings || []).map((m) => m.todos || [])]
-    .flat()
+  const open = projectTodos(p)
+    .map((x) => x.todo)
     .filter((t) => !t.done && !isOldTodo(t));
   const overdue = open.filter((t) => t.due && daysUntil(t.due) < 0);
   const soon = open.filter((t) => t.due && dateTone(t.due) === "soon");
@@ -625,6 +781,7 @@ const state = {
   status: null,
   scan: null,
   filter: { text: "", tags: new Set(), group: "", status: "" },
+  todoFilter: { text: "", tag: "", group: "", all: false },
   view: "",
 };
 
@@ -1019,6 +1176,8 @@ async function route() {
     switch (parts[0] || "") {
       case "":
         return await viewProjects();
+      case "todos":
+        return await viewTodos();
       case "archive":
         return await viewArchive();
       case "settings":
@@ -1467,6 +1626,221 @@ async function deleteGroup(path) {
 }
 
 // ---------------------------------------------------------------------------
+// Todos of all projects
+// ---------------------------------------------------------------------------
+
+async function viewTodos() {
+  const f = state.todoFilter;
+  let items = []; // { project, todo, index, owner, origin, saved, touched }
+  let editing = null; // an item
+  let chain = Promise.resolve(); // saves run one after another
+  let inflight = 0;
+  let outdated = false; // a save failed: load the list again when idle
+
+  const list = h("div", { class: "all-todos" });
+  const notice = h("div");
+
+  function load(scan) {
+    items = scan.projects
+      .filter((p) => !p.archived)
+      // `saved` is the todo as it is in the file, `todo` as it is shown.
+      .flatMap((project) => projectTodos(project).map((x) => ({ ...x, project, saved: x.todo })));
+    notice.replaceChildren(issuesNotice(scan) || "");
+  }
+
+  const first = await loadScan();
+  load(first);
+  const active = first.projects.filter((p) => !p.archived);
+  const groups = groupNames(first);
+  const tags = [...new Set(active.flatMap((p) => p.tags))].sort((a, b) => a.localeCompare(b));
+  if (!groups.includes(f.group)) f.group = "";
+  if (!tags.includes(f.tag)) f.tag = "";
+
+  async function reload() {
+    const scan = await loadScan();
+    if (editing || inflight) return;
+    outdated = false;
+    load(scan);
+    render();
+  }
+
+  const reloadIfOutdated = () => {
+    if (outdated && !editing && !inflight) reload().catch(() => {});
+  };
+
+  /** Changes one todo in its file: `next` is how it is shown (null: removed). */
+  function save(item, next, change) {
+    item.touched = true;
+    if (next) item.todo = next;
+    else items = items.filter((x) => x !== item);
+    inflight++;
+    chain = chain.then(async () => {
+      try {
+        // An earlier save of this todo failed: it is not what is shown.
+        if (item.failed) return;
+        await api("POST", `/api/project/todo?id=${enc(item.project.id)}`, {
+          owner: item.owner,
+          index: item.index,
+          todo: item.saved,
+          change,
+        });
+        item.saved = next;
+        if (!next) {
+          const sameList = (x) => x.project === item.project && x.owner.link === item.owner.link && x.owner.meeting === item.owner.meeting;
+          for (const x of items) if (sameList(x) && x.index > item.index) x.index--;
+        }
+      } catch (e) {
+        item.failed = outdated = true;
+        toast(`Not saved: ${e.message}`, "error");
+      } finally {
+        inflight--;
+      }
+      reloadIfOutdated();
+    });
+  }
+
+  function matches({ project, todo, origin }) {
+    if (f.group && project.group !== f.group && !project.group.startsWith(f.group + "/")) return false;
+    if (f.tag && !project.tags.includes(f.tag)) return false;
+    const hay = `${todo.text} ${project.title} ${origin}`.toLowerCase();
+    return f.text.toLowerCase().split(/\s+/).every((word) => hay.includes(word));
+  }
+
+  function row(item) {
+    const { project, todo } = item;
+    const remove = () => save(item, null, { delete: true });
+    if (editing === item) {
+      return todoEditor(todo, {
+        save: (text, due) => save(item, { ...todo, text, due }, { text, due }),
+        remove,
+        close: () => {
+          editing = null;
+          render();
+          reloadIfOutdated();
+        },
+      });
+    }
+    return todoRow(todo, {
+      origin: h(
+        "span",
+        { class: "todo-origin" },
+        h("a", { href: projectHref(project.id), title: project.group ? `${project.group}/${project.title}` : project.title }, project.title),
+        item.origin ? h("span", { class: "todo-source", title: item.origin }, ` › ${item.origin}`) : null,
+        project.status === "active" ? null : statusBadge(project.status),
+      ),
+      edit: () => {
+        if (editing) return;
+        editing = item;
+        render();
+        focusTodoEditor(list);
+      },
+      toggle: (done) => {
+        const completed = done ? todayIso() : "";
+        save(item, { ...todo, done, completed }, { done, completed });
+        render();
+      },
+      remove: () => {
+        remove();
+        render();
+      },
+    });
+  }
+
+  function render() {
+    // Todos changed here stay where they are (e.g. checked off by mistake)
+    // until the list is loaded again.
+    const shown = items.filter((x) => x === editing || (matches(x) && (f.all || x.touched || (!x.todo.done && !isOldTodo(x.todo)))));
+    const isDone = (x) => x.todo.done && !x.touched;
+    const tone = (x) => (x.todo.due ? dateTone(x.todo.due) : "none");
+    const byDue = (a, b) => a.todo.due.localeCompare(b.todo.due) || a.todo.created.localeCompare(b.todo.created);
+    const section = (title, xs) =>
+      xs.length
+        ? h(
+            "section",
+            { class: "group-section" },
+            h("h2", { class: "section-title" }, h("span", { class: "section-name" }, title), h("span", { class: "pill-count" }, xs.filter((x) => isDone(x) || !x.todo.done).length)),
+            h("ul", { class: "todo-list panel" }, xs.map(row)),
+          )
+        : null;
+    const due = (kind) => shown.filter((x) => !isDone(x) && tone(x) === kind).sort(byDue);
+    const sections = [
+      section("Overdue", due("past")),
+      section("Due within a week", due("soon")),
+      section("Later", due("later")),
+      section("No due date", due("none")),
+      section("Done", shown.filter(isDone).sort((a, b) => b.todo.completed.localeCompare(a.todo.completed))),
+    ].filter(Boolean);
+    const filtered = f.text.trim() || f.group || f.tag;
+    list.replaceChildren(
+      ...(sections.length
+        ? sections
+        : [h("div", { class: "empty" }, filtered ? "No todos match the current filter." : f.all ? "No todos yet." : "No open todos.")]),
+    );
+  }
+
+  const select = (label, all, key, options) =>
+    h(
+      "select",
+      {
+        "aria-label": label,
+        onchange: (e) => {
+          f[key] = e.target.value;
+          render();
+        },
+      },
+      h("option", { value: "" }, all),
+      options.map(([value, text]) => h("option", { value, selected: f[key] === value }, text)),
+    );
+  const search = h("input", {
+    type: "search",
+    class: "search",
+    placeholder: "Search todos, projects…",
+    value: f.text,
+    oninput: (e) => {
+      f.text = e.target.value;
+      render();
+    },
+  });
+  const root = h(
+    "section",
+    { class: "content page todos-page" },
+    h("h1", { class: "page-title" }, "Todos"),
+    notice,
+    h(
+      "div",
+      { class: "filters" },
+      search,
+      groups.length ? select("Group", "All groups", "group", groups.map((g) => [g, g])) : null,
+      tags.length ? select("Tag", "All tags", "tag", tags.map((t) => [t, `#${t}`])) : null,
+      h(
+        "label",
+        { class: "show-all", title: "Also done todos and Slack todos from old @-mentions" },
+        h("input", {
+          type: "checkbox",
+          checked: f.all,
+          onchange: (e) => {
+            f.all = e.target.checked;
+            render();
+          },
+        }),
+        "Show done and older",
+      ),
+    ),
+    list,
+  );
+
+  // Changes made elsewhere (e.g. in Obsidian) show up when coming back.
+  const onVisible = () => {
+    if (!root.isConnected) return document.removeEventListener("visibilitychange", onVisible);
+    if (!document.hidden && !editing && !inflight) reload().catch(() => {});
+  };
+  document.addEventListener("visibilitychange", onVisible);
+
+  render();
+  setView("todos", root);
+}
+
+// ---------------------------------------------------------------------------
 // Archive
 // ---------------------------------------------------------------------------
 
@@ -1653,38 +2027,6 @@ async function viewProject(id) {
     }
     show();
     return wrap;
-  }
-
-  /**
-   * An editor box: commits when focus leaves it or on Enter (Ctrl/⌘+Enter in
-   * multi-line fields unless `enterCommits`), cancels on Escape. `commit`
-   * may return false to keep the editor open (invalid input).
-   */
-  function editorBox(fields, { commit, cancel, enterCommits = false, hint = null }) {
-    const box = h("div", { class: "editor" }, h("div", { class: "editor-fields" }, fields), hint ? h("div", { class: "editor-hint" }, hint) : null);
-    let done = false;
-    const finish = (ok) => {
-      if (done) return;
-      if (ok && commit() === false) return;
-      done = true;
-      stopOutside();
-      if (!ok) cancel();
-    };
-    box.addEventListener("focusout", (e) => {
-      if (e.relatedTarget && !box.contains(e.relatedTarget)) finish(true);
-    });
-    const stopOutside = onPointerOutside(box, () => finish(true));
-    box.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        finish(false);
-      } else if (e.key === "Enter" && (enterCommits || e.target.tagName !== "TEXTAREA" || e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        finish(true);
-      }
-    });
-    return box;
   }
 
   const hintKeys = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
@@ -2048,8 +2390,6 @@ async function viewProject(id) {
         );
     return [ul, addButton];
   }
-
-  const field = (label, el) => h("label", { class: "field" }, h("span", {}, label), el);
 
   /** Title line of a link; JIRA links lead with their issue key. */
   function linkTitleRow(l) {
@@ -2582,18 +2922,10 @@ async function viewProject(id) {
       editing = what;
       openEditors++;
       render();
-      requestAnimationFrame(() => {
-        const inp = wrap.querySelector(".todo-editor input[type=text]");
-        if (!inp) return;
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
-      });
+      focusTodoEditor(wrap);
     }
 
     function editor(t) {
-      const created = t ? t.created : todayIso();
-      const text = h("input", { type: "text", value: t ? t.text : "", placeholder: "What needs to be done?" });
-      const due = h("input", { type: "date", value: t ? t.due : "" });
       let closed = false;
       const close = () => {
         if (closed) return;
@@ -2603,103 +2935,33 @@ async function viewProject(id) {
         render();
         settle();
       };
-      const box = editorBox(
-        [
-          field("Todo", text),
-          h(
-            "div",
-            { class: "field-row" },
-            field("Due", due),
-            h("div", { class: "field static" }, h("span", {}, "Created"), h("span", { class: "static-value" }, formatDate(created))),
-            t && t.done ? h("div", { class: "field static" }, h("span", {}, "Done"), h("span", { class: "static-value" }, formatDate(t.completed))) : null,
+      return todoEditor(t, {
+        save: (text, due) =>
+          change(
+            t
+              ? owner.todos.map((x) => (x === t ? { ...x, text, due } : x))
+              : [...owner.todos, { text, done: false, due, created: todayIso(), completed: "" }],
           ),
-        ],
-        {
-          enterCommits: true,
-          hint: t ? "Enter to save · Esc to cancel · clear the text to delete" : "Enter to add · Esc to cancel",
-          commit: () => {
-            const v = text.value.replace(/\s+/g, " ").trim();
-            if (!t) {
-              if (v) change([...owner.todos, { text: v, done: false, due: due.value, created, completed: "" }]);
-            } else if (!v) {
-              change(owner.todos.filter((x) => x !== t));
-            } else if (v !== t.text || due.value !== t.due) {
-              change(owner.todos.map((x) => (x === t ? { ...x, text: v, due: due.value } : x)));
-            }
-            close();
-          },
-          cancel: close,
-        },
-      );
-      return h("li", { class: "todo-editor" }, box);
+        remove: () => change(owner.todos.filter((x) => x !== t)),
+        close,
+      });
     }
 
     function row(t) {
       if (editing === t) return editor(t);
-      const tone = t.due && !t.done ? dateTone(t.due) : "";
-      const li = h(
-        "li",
-        {
-          class: `todo ${t.done ? "done" : ""} ${readOnly ? "" : "clickable"}`,
-          tabindex: readOnly ? null : 0,
-          title: readOnly ? null : "Click to edit this todo",
-          onclick: (e) => {
-            if (!e.target.closest("input, button, a, .drag-handle")) startEditing(t);
-          },
-          onkeydown: (e) => {
-            if (e.target === li && e.key === "Enter") {
-              e.preventDefault();
-              startEditing(t);
-            }
-          },
+      const li = todoRow(t, {
+        readOnly,
+        handle: readOnly ? null : dragHandle("todo"),
+        edit: () => startEditing(t),
+        toggle: (done) => {
+          change(owner.todos.map((x) => (x === t ? { ...x, done, completed: done ? todayIso() : "" } : x)));
+          render();
         },
-        readOnly ? null : dragHandle("todo"),
-        h("input", {
-          type: "checkbox",
-          checked: t.done,
-          disabled: readOnly,
-          "aria-label": t.done ? "Mark as open" : "Mark as done",
-          onchange: (e) => {
-            const done = e.target.checked;
-            change(owner.todos.map((x) => (x === t ? { ...x, done, completed: done ? todayIso() : "" } : x)));
-            render();
-          },
-        }),
-        h("span", { class: "todo-text" }, inline(t.text)),
-        h(
-          "span",
-          { class: "todo-meta" },
-          t.due ? h("span", { class: `todo-due ${tone}`, title: `Due ${formatDate(t.due)}` }, `due ${t.done ? formatDate(t.due) : relativeDate(t.due)}`) : null,
-          t.done && t.completed
-            ? h("span", { class: "todo-date", title: `Done ${formatDate(t.completed)}` }, `done ${formatDate(t.completed)}`)
-            : t.created
-              ? h("span", { class: "todo-date", title: `Created ${formatDate(t.created)}` }, formatDate(t.created))
-              : null,
-        ),
-        readOnly
-          ? null
-          : h(
-              "button",
-              { type: "button", class: "icon-button edit", title: "Edit todo", "aria-label": "Edit todo", onclick: () => startEditing(t) },
-              "✎",
-            ),
-        readOnly
-          ? null
-          : h(
-              "button",
-              {
-                type: "button",
-                class: "icon-button remove",
-                title: "Remove todo",
-                "aria-label": "Remove todo",
-                onclick: () => {
-                  change(owner.todos.filter((x) => x !== t));
-                  render();
-                },
-              },
-              "✕",
-            ),
-      );
+        remove: () => {
+          change(owner.todos.filter((x) => x !== t));
+          render();
+        },
+      });
       li.sortItem = t;
       return li;
     }
