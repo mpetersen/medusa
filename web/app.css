@@ -473,10 +473,8 @@ a.item-sub:hover { color: var(--accent-text); }
 .todo:hover .remove, .todo .remove:focus-visible, .todo:hover .edit, .todo .edit:focus-visible { opacity: 1; }
 @media (hover: none) { .todo .remove, .todo .edit { opacity: 1; } }
 /* The view of all todos: each row also shows where the todo belongs. */
-.todos-page { max-width: 1100px; }
 .todos-page .filters { flex-wrap: wrap; align-items: center; }
 .todos-page .filters .search { min-width: 12rem; }
-.todos-page .filters select { max-width: 14rem; }
 .show-all { display: flex; align-items: center; gap: 0.4rem; font-size: var(--fs-small); font-weight: normal; color: var(--muted); white-space: nowrap; }
 .show-all input { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
 .all-todos .todo-list { margin: 0; padding: 0.5rem 0.9rem; }
@@ -485,7 +483,7 @@ a.item-sub:hover { color: var(--accent-text); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .todo-origin .badge { margin-left: 0.4rem; }
-@media (max-width: 760px) {
+@media (max-width: 1050px) {
   .all-todos .todo { flex-wrap: wrap; }
   .all-todos .todo-text { flex-basis: 50%; }
   .all-todos .todo-meta, .todo-origin { order: 1; width: auto; flex: 1 0 100%; padding-left: 1.55rem; margin-top: 0; }

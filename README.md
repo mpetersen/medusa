@@ -813,8 +813,8 @@ Main views:
   `project.md` in Obsidian (can be turned off in Settings → Storage).
 - **Todos** — the open todos of all projects (also of their links and
   meetings; archived projects are left out), grouped by due date: overdue, due
-  within a week, later, no due date. Filter by text, group and tag; "Show done
-  and older" adds the hidden ones. Todos are checked off, edited and removed
+  within a week, later, no due date. Filter by text, group, status and tag;
+  "Show done and older" adds the hidden ones. Todos are checked off, edited and removed
   in place; only the todo itself is changed in the project's file. If it was
   changed elsewhere in the meantime, nothing is overwritten and the list is
   loaded again. New todos are added on the project page.

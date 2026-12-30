@@ -781,7 +781,7 @@ const state = {
   status: null,
   scan: null,
   filter: { text: "", tags: new Set(), group: "", status: "" },
-  todoFilter: { text: "", tag: "", group: "", all: false },
+  todoFilter: { text: "", tags: new Set(), group: "", status: "", all: false },
   view: "",
 };
 
@@ -1269,8 +1269,11 @@ async function openNewProject(group = "") {
 // Projects list
 // ---------------------------------------------------------------------------
 
+/** Whether a project is in a group or one of its subgroups ("": any). */
+const inGroup = (p, group) => !group || p.group === group || p.group.startsWith(group + "/");
+
 function matchesFilter(p, f) {
-  if (f.group && p.group !== f.group && !p.group.startsWith(f.group + "/")) return false;
+  if (!inGroup(p, f.group)) return false;
   if (f.status && p.status !== f.status) return false;
   for (const t of f.tags) if (!p.tags.includes(t)) return false;
   if (f.text) {
@@ -1301,6 +1304,94 @@ function issuesNotice(scan) {
   );
 }
 
+/**
+ * The sidebar that filters by group, status and tag (projects, todos).
+ * opts: filter { group, status, tags }, groups (names),
+ *       count(test) -> number shown for the projects that pass `test`,
+ *       tags (names), changed() after a click, groupActions() -> nodes below
+ *       the groups (optional), groupTarget(button, group) -> button (optional)
+ * Returns { el, render }.
+ */
+function filterSidebar({ filter: f, groups, count, tags, changed, groupActions = null, groupTarget = (el) => el }) {
+  const el = h("aside", { class: "sidebar" });
+  const update = (change) => () => {
+    change();
+    render();
+    changed();
+  };
+  const button = (selected, label, n, attrs, change) =>
+    h(
+      "button",
+      { type: "button", class: `group ${selected ? "selected" : ""}`, ...attrs, onclick: update(change) },
+      h("span", { class: "group-name" }, label),
+      h("span", { class: "count" }, n),
+    );
+  const groupButton = (g, label, title) =>
+    groupTarget(
+      button(f.group === g, label, count((p) => inGroup(p, g)), { title }, () => (f.group = g)),
+      g,
+    );
+  const statusButton = (st, label) =>
+    button(
+      f.status === st,
+      [st ? h("span", { class: `status-dot status-${st}`, "aria-hidden": "true" }) : null, label],
+      count((p) => !st || p.status === st),
+      {},
+      () => (f.status = st),
+    );
+
+  function render() {
+    const tagCounts = tags.map((t) => [t, count((p) => p.tags.includes(t))]).filter(([t, n]) => n || f.tags.has(t));
+    el.replaceChildren(
+      h(
+        "div",
+        { class: "panel sidebar-panel reveal-scope" },
+        h("h3", {}, "Groups"),
+        h(
+          "ul",
+          { class: "groups" },
+          h("li", {}, groupButton("", "All projects", groupActions ? "All projects (drop a project here to take it out of its group)" : "All projects")),
+          groups.map((g) => h("li", { class: `depth-${Math.min(g.split("/").length - 1, 6)}` }, groupButton(g, g.split("/").pop(), g))),
+        ),
+        groupActions ? groupActions() : null,
+        h("h3", {}, "Status"),
+        h(
+          "ul",
+          { class: "groups statuses" },
+          h("li", {}, statusButton("", "Any status")),
+          state.status.statuses.map((st) => h("li", {}, statusButton(st, statusLabel(st)))),
+        ),
+        tagCounts.length
+          ? [
+              h("h3", {}, "Tags"),
+              h(
+                "div",
+                { class: "tags" },
+                tagCounts.map(([t, n]) =>
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: `tag ${f.tags.has(t) ? "selected" : ""}`,
+                      onclick: update(() => (f.tags.has(t) ? f.tags.delete(t) : f.tags.add(t))),
+                    },
+                    `#${t}`,
+                    h("span", { class: "tag-count" }, n),
+                  ),
+                ),
+              ),
+            ]
+          : null,
+      ),
+    );
+  }
+  render();
+  return { el, render };
+}
+
+/** All tags of the projects, sorted. */
+const tagNames = (projects) => [...new Set(projects.flatMap((p) => p.tags))].sort((a, b) => a.localeCompare(b));
+
 async function viewProjects() {
   const scan = await loadScan();
   const active = scan.projects.filter((p) => !p.archived);
@@ -1308,11 +1399,7 @@ async function viewProjects() {
   const groups = groupNames(scan);
   if (f.group && !groups.includes(f.group)) f.group = "";
 
-  const sidebar = h("aside", { class: "sidebar" });
   const content = h("section", { class: "content" });
-
-  const tagCounts = new Map();
-  for (const p of active) for (const t of p.tags) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
 
   const searchBox = h("input", {
     type: "search",
@@ -1324,87 +1411,28 @@ async function viewProjects() {
       renderList();
     },
   });
-  function renderSidebar() {
-    const count = (g) => active.filter((p) => !g || p.group === g || p.group.startsWith(g + "/")).length;
-    sidebar.replaceChildren(
+
+  const sidebar = filterSidebar({
+    filter: f,
+    groups,
+    count: (test) => active.filter(test).length,
+    tags: tagNames(active),
+    changed: () => renderList(),
+    groupTarget: (button, g) => projectDropTarget(button, g),
+    groupActions: () =>
       h(
         "div",
-        { class: "panel sidebar-panel reveal-scope" },
-        h("h3", {}, "Groups"),
-        h(
-          "ul",
-          { class: "groups" },
-          h("li", {}, groupButton("", "All projects", count(""))),
-          groups.map((g) => {
-            const depth = g.split("/").length - 1;
-            return h("li", { class: `depth-${Math.min(depth, 6)}` }, groupButton(g, g.split("/").pop(), count(g)));
-          }),
-        ),
-        h(
-          "div",
-          { class: "group-actions" },
-          h("button", { class: "link-button reveal-action", type: "button", onclick: newGroup }, "+ New group"),
-          f.group
-            ? h("button", { class: "link-button reveal-action", type: "button", title: `Rename ${f.group}`, onclick: () => renameGroup(f.group) }, "Rename")
-            : null,
-          // Only empty groups can be deleted (the server also refuses folders with other files).
-          f.group && !count(f.group)
-            ? h("button", { class: "link-button danger reveal-action", type: "button", title: `Delete ${f.group}`, onclick: () => deleteGroup(f.group) }, "Delete")
-            : null,
-        ),
-        h("h3", {}, "Status"),
-        h(
-          "ul",
-          { class: "groups statuses" },
-          h("li", {}, statusButton("", "Any status", active.length)),
-          state.status.statuses.map((st) =>
-            h("li", {}, statusButton(st, statusLabel(st), active.filter((p) => p.status === st).length)),
-          ),
-        ),
-        // replaceChildren (unlike h) would render null as the text "null".
-        ...(tagCounts.size
-          ? [
-              h("h3", {}, "Tags"),
-              h(
-                "div",
-                { class: "tags" },
-                [...tagCounts.entries()]
-                  .sort((a, b) => a[0].localeCompare(b[0]))
-                  .map(([t, n]) =>
-                    h(
-                      "button",
-                      { type: "button", class: `tag ${f.tags.has(t) ? "selected" : ""}`, onclick: () => toggleTag(t) },
-                      `#${t}`,
-                      h("span", { class: "tag-count" }, n),
-                    ),
-                  ),
-              ),
-            ]
-          : []),
+        { class: "group-actions" },
+        h("button", { class: "link-button reveal-action", type: "button", onclick: newGroup }, "+ New group"),
+        f.group
+          ? h("button", { class: "link-button reveal-action", type: "button", title: `Rename ${f.group}`, onclick: () => renameGroup(f.group) }, "Rename")
+          : null,
+        // Only empty groups can be deleted (the server also refuses folders with other files).
+        f.group && !active.some((p) => inGroup(p, f.group))
+          ? h("button", { class: "link-button danger reveal-action", type: "button", title: `Delete ${f.group}`, onclick: () => deleteGroup(f.group) }, "Delete")
+          : null,
       ),
-    );
-  }
-
-  function groupButton(g, label, n) {
-    return projectDropTarget(
-      h(
-        "button",
-        {
-          type: "button",
-          class: `group ${f.group === g ? "selected" : ""}`,
-          title: g || "All projects (drop a project here to take it out of its group)",
-          onclick: () => {
-            f.group = g;
-            renderSidebar();
-            renderList();
-          },
-        },
-        h("span", { class: "group-name" }, label),
-        h("span", { class: "count" }, n),
-      ),
-      g,
-    );
-  }
+  });
 
   // --- Moving projects to another group by drag and drop ---------------------
 
@@ -1458,27 +1486,10 @@ async function viewProjects() {
     return el;
   }
 
-  function statusButton(st, label, n) {
-    return h(
-      "button",
-      {
-        type: "button",
-        class: `group ${f.status === st ? "selected" : ""}`,
-        onclick: () => {
-          f.status = st;
-          renderSidebar();
-          renderList();
-        },
-      },
-      h("span", { class: "group-name" }, st ? h("span", { class: `status-dot status-${st}`, "aria-hidden": "true" }) : null, label),
-      h("span", { class: "count" }, n),
-    );
-  }
-
   function toggleTag(t) {
     if (f.tags.has(t)) f.tags.delete(t);
     else f.tags.add(t);
-    renderSidebar();
+    sidebar.render();
     renderList();
   }
 
@@ -1517,10 +1528,9 @@ async function viewProjects() {
     );
   }
 
-  renderSidebar();
   renderList();
   content.append(issuesNotice(scan) || "", h("div", { class: "filters" }, searchBox), list);
-  setView("projects", h("div", { class: "layout" }, sidebar, content));
+  setView("projects", h("div", { class: "layout" }, sidebar.el, content));
   searchBox.focus();
 }
 
@@ -1652,9 +1662,20 @@ async function viewTodos() {
   load(first);
   const active = first.projects.filter((p) => !p.archived);
   const groups = groupNames(first);
-  const tags = [...new Set(active.flatMap((p) => p.tags))].sort((a, b) => a.localeCompare(b));
+  const tags = tagNames(active);
   if (!groups.includes(f.group)) f.group = "";
-  if (!tags.includes(f.tag)) f.tag = "";
+  for (const t of f.tags) if (!tags.includes(t)) f.tags.delete(t);
+
+  /** Shown unless filtered out: open todos, with "Show done and older" all. */
+  const listed = ({ todo }) => f.all || (!todo.done && !isOldTodo(todo));
+  const sidebar = filterSidebar({
+    filter: f,
+    groups,
+    // The numbers are todos, not projects.
+    count: (test) => items.filter((x) => listed(x) && test(x.project)).length,
+    tags,
+    changed: () => render(),
+  });
 
   async function reload() {
     const scan = await loadScan();
@@ -1700,8 +1721,7 @@ async function viewTodos() {
   }
 
   function matches({ project, todo, origin }) {
-    if (f.group && project.group !== f.group && !project.group.startsWith(f.group + "/")) return false;
-    if (f.tag && !project.tags.includes(f.tag)) return false;
+    if (!matchesFilter(project, { ...f, text: "" })) return false;
     const hay = `${todo.text} ${project.title} ${origin}`.toLowerCase();
     return f.text.toLowerCase().split(/\s+/).every((word) => hay.includes(word));
   }
@@ -1747,9 +1767,10 @@ async function viewTodos() {
   }
 
   function render() {
+    sidebar.render();
     // Todos changed here stay where they are (e.g. checked off by mistake)
     // until the list is loaded again.
-    const shown = items.filter((x) => x === editing || (matches(x) && (f.all || x.touched || (!x.todo.done && !isOldTodo(x.todo)))));
+    const shown = items.filter((x) => x === editing || (matches(x) && (x.touched || listed(x))));
     const isDone = (x) => x.todo.done && !x.touched;
     const tone = (x) => (x.todo.due ? dateTone(x.todo.due) : "none");
     const byDue = (a, b) => a.todo.due.localeCompare(b.todo.due) || a.todo.created.localeCompare(b.todo.created);
@@ -1770,7 +1791,7 @@ async function viewTodos() {
       section("No due date", due("none")),
       section("Done", shown.filter(isDone).sort((a, b) => b.todo.completed.localeCompare(a.todo.completed))),
     ].filter(Boolean);
-    const filtered = f.text.trim() || f.group || f.tag;
+    const filtered = f.text.trim() || f.group || f.status || f.tags.size;
     list.replaceChildren(
       ...(sections.length
         ? sections
@@ -1778,19 +1799,6 @@ async function viewTodos() {
     );
   }
 
-  const select = (label, all, key, options) =>
-    h(
-      "select",
-      {
-        "aria-label": label,
-        onchange: (e) => {
-          f[key] = e.target.value;
-          render();
-        },
-      },
-      h("option", { value: "" }, all),
-      options.map(([value, text]) => h("option", { value, selected: f[key] === value }, text)),
-    );
   const search = h("input", {
     type: "search",
     class: "search",
@@ -1803,15 +1811,12 @@ async function viewTodos() {
   });
   const root = h(
     "section",
-    { class: "content page todos-page" },
-    h("h1", { class: "page-title" }, "Todos"),
+    { class: "content todos-page" },
     notice,
     h(
       "div",
       { class: "filters" },
       search,
-      groups.length ? select("Group", "All groups", "group", groups.map((g) => [g, g])) : null,
-      tags.length ? select("Tag", "All tags", "tag", tags.map((t) => [t, `#${t}`])) : null,
       h(
         "label",
         { class: "show-all", title: "Also done todos and Slack todos from old @-mentions" },
@@ -1837,7 +1842,8 @@ async function viewTodos() {
   document.addEventListener("visibilitychange", onVisible);
 
   render();
-  setView("todos", root);
+  setView("todos", h("div", { class: "layout" }, sidebar.el, root));
+  search.focus();
 }
 
 // ---------------------------------------------------------------------------
